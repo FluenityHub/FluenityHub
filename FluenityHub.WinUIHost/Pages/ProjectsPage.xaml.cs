@@ -52,7 +52,10 @@ public sealed partial class ProjectsPage : Page
     private string? _suspendedSelectionPath;
     private double _suspendedScrollOffset;
     private ProjectListItemViewModel? _contextMenuRow;
-    private DateTime _projectStoreChangeStampUtc;
+    private string _projectStoreFingerprint = string.Empty;
+    private UnityHubProjectMonitor? _projectMonitor;
+    private int _projectMonitorGeneration;
+    private bool _projectReloadPending;
     private sealed record ProjectSourceControlRefresh(
         string ProjectPath,
         SourceControlDetectionResult? SourceControl);
@@ -75,8 +78,17 @@ public sealed partial class ProjectsPage : Page
     {
         _projectConnectionService = new ProjectConnectionService(_projectService);
         InitializeComponent();
-        Loaded += (_, _) => SearchKeyboardAccelerator.IsEnabled = true;
-        Unloaded += (_, _) => SearchKeyboardAccelerator.IsEnabled = false;
+        Loaded += (_, _) =>
+        {
+            SearchKeyboardAccelerator.IsEnabled = true;
+            StartProjectMonitor();
+            RefreshExternalProjectMetadata(forceRefresh: _projectReloadPending);
+        };
+        Unloaded += (_, _) =>
+        {
+            SearchKeyboardAccelerator.IsEnabled = false;
+            StopProjectMonitor();
+        };
         ReloadData(showSuccessMessage: false);
     }
 
@@ -86,6 +98,7 @@ public sealed partial class ProjectsPage : Page
         _isResourceSaving = enabled;
         if (enabled)
         {
+            StopProjectMonitor();
             _suspendedSelectionPath = (ProjectsListView.SelectedItem as ProjectListItemViewModel)?.Project.Path;
             var scrollViewer = FindListScrollViewer(ProjectsListView);
             _suspendedScrollOffset = scrollViewer?.VerticalOffset ?? 0;
@@ -101,7 +114,37 @@ public sealed partial class ProjectsPage : Page
             if (_suspendedSelectionPath is not null && _projectRows.TryGetValue(_suspendedSelectionPath, out var row))
                 ProjectsListView.SelectedItem = row;
             ProjectsListView.Loaded += OnProjectListResumed;
+            StartProjectMonitor();
+            RefreshExternalProjectMetadata(forceRefresh: true);
         }
+    }
+
+    private void StartProjectMonitor()
+    {
+        if (_projectMonitor is not null || _isResourceSaving || !IsLoaded
+            || !Directory.Exists(UnityHubProjectService.HubDirectory)) return;
+        var generation = ++_projectMonitorGeneration;
+        var dispatcher = DispatcherQueue;
+        try
+        {
+            _projectMonitor = new UnityHubProjectMonitor(UnityHubProjectService.HubDirectory, () =>
+                dispatcher.TryEnqueue(() =>
+                {
+                    if (generation == _projectMonitorGeneration && IsLoaded && !_isResourceSaving)
+                        RefreshExternalProjectMetadata(forceRefresh: true);
+                }));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.TraceWarning($"Unity Hub project monitoring could not start: {ex.GetType().Name}");
+        }
+    }
+
+    private void StopProjectMonitor()
+    {
+        ++_projectMonitorGeneration;
+        _projectMonitor?.Dispose();
+        _projectMonitor = null;
     }
 
     private void OnProjectListResumed(object sender, RoutedEventArgs e)
@@ -131,6 +174,8 @@ public sealed partial class ProjectsPage : Page
         }
 
         _isReloadingData = true;
+        _projectReloadPending = false;
+        var observedFingerprint = _projectService.GetProjectStoreFingerprint();
         try
         {
             SetProjectsLoadingState(true);
@@ -286,25 +331,28 @@ public sealed partial class ProjectsPage : Page
         }
         finally
         {
-            _projectStoreChangeStampUtc = _projectService.GetProjectStoreChangeStampUtc();
+            _projectStoreFingerprint = observedFingerprint;
             SetProjectsLoadingState(false);
             _isReloadingData = false;
+            if (_projectReloadPending && IsLoaded && !_isResourceSaving)
+                DispatcherQueue.TryEnqueue(() => RefreshExternalProjectMetadata(forceRefresh: true));
         }
     }
 
     public void RefreshExternalProjectMetadata()
+        => RefreshExternalProjectMetadata(forceRefresh: false);
+
+    private void RefreshExternalProjectMetadata(bool forceRefresh)
     {
+        if (_isResourceSaving) return;
+        StartProjectMonitor();
+        var currentFingerprint = _projectService.GetProjectStoreFingerprint();
+        if (!forceRefresh && currentFingerprint == _projectStoreFingerprint) return;
         if (_isReloadingData)
         {
+            _projectReloadPending = true;
             return;
         }
-
-        var currentStamp = _projectService.GetProjectStoreChangeStampUtc();
-        if (currentStamp <= _projectStoreChangeStampUtc)
-        {
-            return;
-        }
-
         ReloadData(showSuccessMessage: false);
     }
 

@@ -10,6 +10,9 @@ public sealed class UnityEditorInstallationService
     private static readonly Regex ItemProgressMessagePattern = new(
         "^(?:Downloading|Installing)\\s+(?<name>.+?)(?:\\.{3}|…)?$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex EditorArtifactPattern = new(
+        "^[0-9]+\\.[0-9]+\\.[0-9]+[abfp][0-9]+(?:c[0-9]+)?(?:-(?:x86_64|arm64))?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly TimeSpan InactivityTimeout = TimeSpan.FromMinutes(10);
     private static readonly TimeSpan TransientInstallerRetryDelay = TimeSpan.FromSeconds(2);
     private const int MaximumInstallAttempts = 4;
@@ -355,63 +358,27 @@ public sealed class UnityEditorInstallationService
 
     private static UnityModuleInstallProgress? ParseProgress(string line)
     {
-        try
+        var parsed = UnityModuleService.ParseProgress(line);
+        if (parsed is null) return null;
+        var phase = parsed.Phase ?? (parsed.Message.Contains("download", StringComparison.OrdinalIgnoreCase) ? "download" : "install");
+        var percentage = parsed.Percentage;
+        NormalizeProgressPhase(parsed.Message, ref phase, ref percentage);
+        var moduleName = parsed.ModuleName ?? ExtractModuleName(parsed.Message);
+        var isEditorProgress = moduleName?.StartsWith("Unity (", StringComparison.OrdinalIgnoreCase) == true
+            || (moduleName is not null && EditorArtifactPattern.IsMatch(moduleName))
+            || (parsed.ModuleId is not null && EditorArtifactPattern.IsMatch(parsed.ModuleId));
+        return parsed with
         {
-            using var document = JsonDocument.Parse(line);
-            var root = document.RootElement;
-            var data = root.TryGetProperty("data", out var nested) && nested.ValueKind == JsonValueKind.Object
-                ? nested
-                : root;
-            var message = ReadString(data, "msg")
-                ?? ReadString(data, "message")
-                ?? ReadString(root, "message");
-            var phase = ReadString(data, "phase") ?? ReadString(data, "status") ?? "download";
-            double? percentage = null;
-            foreach (var name in new[] { "pct", "percentage", "percent", "progress" })
-            {
-                if (data.TryGetProperty(name, out var value)
-                    && value.ValueKind == JsonValueKind.Number
-                    && value.TryGetDouble(out var parsed))
-                {
-                    percentage = parsed <= 1 && name == "progress" ? parsed * 100 : parsed;
-                    break;
-                }
-            }
-
-            if (message is null && percentage is null)
-            {
-                return null;
-            }
-
-            NormalizeProgressPhase(message, ref phase, ref percentage);
-            var moduleName = ExtractModuleName(message);
-            var isEditorProgress = moduleName?.StartsWith(
-                "Unity (",
-                StringComparison.OrdinalIgnoreCase) == true;
-            return new(
-                message ?? "Installing Unity Editor.",
-                percentage,
-                phase,
-                isEditorProgress ? "Unity Editor" : moduleName,
-                ModuleId: isEditorProgress ? "unity-editor" : null);
-        }
-        catch (JsonException)
-        {
-            var moduleName = ExtractModuleName(line);
-            var isEditorProgress = moduleName?.StartsWith(
-                "Unity (",
-                StringComparison.OrdinalIgnoreCase) == true;
-            return new(
-                line,
-                Phase: line.Contains("download", StringComparison.OrdinalIgnoreCase) ? "download" : "install",
-                ModuleName: isEditorProgress ? "Unity Editor" : moduleName,
-                ModuleId: isEditorProgress ? "unity-editor" : null);
-        }
+            Percentage = percentage,
+            Phase = phase,
+            ModuleName = isEditorProgress ? "Unity Editor" : moduleName,
+            ModuleId = isEditorProgress ? "unity-editor" : parsed.ModuleId
+        };
     }
 
     private static string? ExtractModuleName(string? message)
     {
-        if (string.IsNullOrWhiteSpace(message))
+        if (string.IsNullOrWhiteSpace(message) || message.Contains(','))
         {
             return null;
         }

@@ -18,7 +18,10 @@ public sealed record UnityCliReleaseInfo(
     string Version,
     Uri DownloadUri,
     string Sha256,
-    long? DownloadSizeBytes);
+    long? DownloadSizeBytes)
+{
+    public string ReleaseChannel { get; init; } = "stable";
+}
 
 public sealed record UnityCliDownloadProgress(
     long BytesReceived,
@@ -29,10 +32,17 @@ public sealed class UnityCliToolService
 {
     private const long MaximumBinaryBytes = 256L * 1024 * 1024;
     private const int MaximumManifestBytes = 1024 * 1024;
-    public const string ReleaseChannelDisplayName = "Beta";
-    private const string ReleaseChannel = "beta";
+    public string ReleaseChannel => ReadState()?.ReleaseChannel == "beta" ? "beta" : "stable";
+    public string ReleaseChannelDisplayName => GetChannelDisplayName(ReleaseChannel);
     private const string CdnBaseUrl = "https://public-cdn.cloud.unity3d.com/hub/prod/cli/";
-    private const string ManifestUrl = CdnBaseUrl + "latest-" + ReleaseChannel + ".json";
+    internal static Uri GetManifestUri(string channel) => new(CdnBaseUrl + (channel switch
+    {
+        "stable" => "latest.json",
+        "beta" => "latest-beta.json",
+        _ => throw new ArgumentException("Unknown Unity CLI release channel.", nameof(channel))
+    }));
+
+    public static string GetChannelDisplayName(string channel) => channel == "beta" ? "Experimental" : "Stable";
     private const string TrustedHost = "public-cdn.cloud.unity3d.com";
     private static readonly Regex SafeVersionPattern =
         new("^[0-9A-Za-z][0-9A-Za-z.-]{0,63}$", RegexOptions.CultureInvariant);
@@ -180,11 +190,16 @@ public sealed class UnityCliToolService
         return null;
     }
 
+    public Task<UnityCliReleaseInfo> GetLatestReleaseAsync(
+        CancellationToken cancellationToken = default)
+        => GetLatestReleaseAsync(ReleaseChannel, cancellationToken);
+
     public async Task<UnityCliReleaseInfo> GetLatestReleaseAsync(
+        string channel,
         CancellationToken cancellationToken = default)
     {
         NetworkConnectivityService.Current.EnsureCanAttemptInternet();
-        using var manifestRequest = new HttpRequestMessage(HttpMethod.Get, ManifestUrl);
+        using var manifestRequest = new HttpRequestMessage(HttpMethod.Get, GetManifestUri(channel));
         manifestRequest.Headers.CacheControl = new CacheControlHeaderValue
         {
             NoCache = true
@@ -280,7 +295,7 @@ public sealed class UnityCliToolService
             manifest.Version,
             downloadUri,
             binary.Sha256.ToLowerInvariant(),
-            downloadSize);
+            downloadSize) { ReleaseChannel = channel };
     }
 
     public static bool IsReleaseNewer(string? installedVersion, string releaseVersion)
@@ -388,6 +403,7 @@ public sealed class UnityCliToolService
     {
         NetworkConnectivityService.Current.EnsureCanAttemptInternet();
         ValidateRelease(release);
+        _ = GetManifestUri(release.ReleaseChannel);
         Directory.CreateDirectory(ToolRootPath);
 
         var versionDirectory = GetVersionDirectory(release.Version);
@@ -400,7 +416,7 @@ public sealed class UnityCliToolService
             if (existingHash.Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
             {
                 await ValidateCompatibilityAsync(destinationPath, cancellationToken);
-                WriteState(new UnityCliState(release.Version, release.Sha256));
+                WriteState(new UnityCliState(release.Version, release.Sha256, release.ReleaseChannel));
                 DeleteOldVersions(release.Version);
                 return new UnityCliStatus(true, release.Version, destinationPath);
             }
@@ -408,7 +424,7 @@ public sealed class UnityCliToolService
 
         var temporaryPath = Path.Combine(
             ToolRootPath,
-            $".unity-{Guid.NewGuid():N}.download");
+            $".unity-{Guid.NewGuid():N}.exe");
         try
         {
             using var response = await HttpClient.GetAsync(
@@ -469,18 +485,9 @@ public sealed class UnityCliToolService
                     "Unity CLI verification failed because the SHA-256 checksum did not match.");
             }
 
+            await ValidateCompatibilityAsync(temporaryPath, cancellationToken);
             File.Move(temporaryPath, destinationPath, overwrite: true);
-            try
-            {
-                await ValidateCompatibilityAsync(destinationPath, cancellationToken);
-            }
-            catch
-            {
-                TryDeleteFile(destinationPath);
-                throw;
-            }
-
-            WriteState(new UnityCliState(release.Version, release.Sha256));
+            WriteState(new UnityCliState(release.Version, release.Sha256, release.ReleaseChannel));
             DeleteOldVersions(release.Version);
             return new UnityCliStatus(true, release.Version, destinationPath);
         }
@@ -732,7 +739,7 @@ public sealed class UnityCliToolService
         }
     }
 
-    internal sealed record UnityCliState(string Version, string Sha256);
+    internal sealed record UnityCliState(string Version, string Sha256, string ReleaseChannel = "stable");
 
     internal sealed class UnityCliManifest
     {

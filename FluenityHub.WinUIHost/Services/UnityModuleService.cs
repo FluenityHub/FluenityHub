@@ -28,7 +28,8 @@ public sealed record UnityModuleInstallProgress(
     string? ModuleName = null,
     long? BytesReceived = null,
     long? TotalBytes = null,
-    string? ModuleId = null);
+    string? ModuleId = null,
+    bool IsItemProgress = false);
 
 public sealed class UnityModuleService
 {
@@ -2104,7 +2105,7 @@ public sealed class UnityModuleService
             ? "Windows administrator approval is required to install this module. Retry and approve the UAC prompt. Downloaded files remain cached."
             : message;
 
-    private static UnityModuleInstallProgress? ParseProgress(string line)
+    internal static UnityModuleInstallProgress? ParseProgress(string line)
     {
         var trimmed = line.Trim();
         if (!trimmed.StartsWith("{", StringComparison.Ordinal))
@@ -2162,6 +2163,14 @@ public sealed class UnityModuleService
                 "downloadedBytes",
                 "completedBytes");
             var totalBytes = FindInt64(root, "totalBytes", "bytesTotal");
+            var isItemProgress = false;
+            if (bytesReceived is >= 0 and long received && totalBytes is > 0 and long total
+                && (!string.IsNullOrWhiteSpace(FindString(root, "moduleId", "moduleID"))
+                    || !string.IsNullOrWhiteSpace(FindString(root, "moduleName", "module"))))
+            {
+                isItemProgress = true;
+                percentage = received * 100d / total;
+            }
             if (percentage is null && bytesReceived is >= 0 && totalBytes is > 0)
             {
                 percentage = bytesReceived.Value * 100d / totalBytes.Value;
@@ -2172,6 +2181,18 @@ public sealed class UnityModuleService
                 percentage = double.IsFinite(percentage.Value)
                     ? Math.Clamp(percentage.Value, 0, 100)
                     : null;
+            }
+
+            if (message.Contains("validat", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("verif", StringComparison.OrdinalIgnoreCase))
+            {
+                phase = "verify";
+                percentage = null;
+            }
+            else if (message.Contains("starting install", StringComparison.OrdinalIgnoreCase))
+            {
+                phase = "install";
+                percentage = null;
             }
 
             if (string.IsNullOrWhiteSpace(message)
@@ -2188,7 +2209,8 @@ public sealed class UnityModuleService
                 moduleName?.Trim(),
                 bytesReceived,
                 totalBytes,
-                moduleId?.Trim());
+                moduleId?.Trim(),
+                isItemProgress);
         }
         catch (JsonException)
         {

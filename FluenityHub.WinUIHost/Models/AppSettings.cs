@@ -15,6 +15,7 @@ public sealed class AppSettings
     public bool LaunchEditorInOfflineMode { get; set; } = false;
     public bool HideAccountAvatar { get; set; } = false;
     public List<string> DismissedWarnings { get; set; } = [];
+    public List<string> DismissedUnityActivityIds { get; set; } = [];
     public List<string> CustomFavoritePaths { get; set; } = [];
     public List<string> CustomEditorPaths { get; set; } = [];
     public List<string> CustomTemplatePaths { get; set; } = [];

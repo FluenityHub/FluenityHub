@@ -153,7 +153,18 @@
                 Description="Managed by Unity Hub or Unity CLI" Visibility="Collapsed" Margin="0,0,0,12" ItemsSource="{x:Bind ExternalActivities}">
                 <controls:SettingsExpander.ItemTemplate>
                     <DataTemplate x:DataType="models:UnityExternalActivityInfo">
-                        <controls:SettingsCard Header="{x:Bind Title}" Description="{x:Bind Status}" />
+                        <controls:SettingsCard Header="{x:Bind Title}" Description="{x:Bind Status}">
+                            <Button
+                                Width="32" Height="32" Padding="0"
+                                AutomationProperties.Name="{x:Bind DismissAutomationName}"
+                                ToolTipService.ToolTip="Dismiss activity"
+                                Style="{StaticResource SubtleButtonStyle}"
+                                Visibility="{x:Bind CanDismiss}"
+                                Tag="{x:Bind}"
+                                Click="OnDismissExternalActivityClick">
+                                <FontIcon FontSize="12" Glyph="&#xE711;" />
+                            </Button>
+                        </controls:SettingsCard>
                     </DataTemplate>
                 </controls:SettingsExpander.ItemTemplate>
             </controls:SettingsExpander>

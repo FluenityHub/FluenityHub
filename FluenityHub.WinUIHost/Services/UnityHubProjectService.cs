@@ -29,39 +29,9 @@ public sealed class UnityHubProjectService
 
     private sealed record StoredProject(string Path, string Data);
 
-    public DateTime GetProjectStoreChangeStampUtc()
-    {
-        var latest = DateTime.MinValue;
-        foreach (var path in new[]
-                 {
-                     HubDatabasePath,
-                     HubDatabasePath + "-wal",
-                     ProjectsJsonPath
-                 })
-        {
-            try
-            {
-                if (File.Exists(path))
-                {
-                    var lastWrite = File.GetLastWriteTimeUtc(path);
-                    if (lastWrite > latest)
-                    {
-                        latest = lastWrite;
-                    }
-                }
-            }
-            catch (IOException)
-            {
-                // A transient Hub write will be observed on the next activation.
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Keep the last successfully observed store timestamp.
-            }
-        }
+    internal static string HubDirectory => Path.GetDirectoryName(HubDatabasePath)!;
 
-        return latest;
-    }
+    internal string GetProjectStoreFingerprint() => UnityHubProjectMonitor.GetFingerprint(HubDirectory);
 
     public List<UnityProjectInfo> GetRecentProjects(
         bool repairProjectsFile = true,
@@ -74,21 +44,23 @@ public sealed class UnityHubProjectService
             var mirroredProjects = new Dictionary<string, StoredProject>(StringComparer.OrdinalIgnoreCase);
             if (File.Exists(ProjectsJsonPath))
             {
-                if (repairProjectsFile)
+                try
                 {
-                    RepairProjectsJson();
+                    foreach (var mirroredProject in ReadProjectsFromJson())
+                    {
+                        mirroredProjects[mirroredProject.Path] = mirroredProject;
+                    }
                 }
-
-                foreach (var mirroredProject in ReadProjectsFromJson())
+                catch (Exception ex) when (ex is JsonException or InvalidDataException)
                 {
-                    mirroredProjects[mirroredProject.Path] = mirroredProject;
+                    System.Diagnostics.Trace.TraceWarning("Unity Hub legacy metadata could not be read; using database records.");
                 }
             }
 
-            // SQLite owns list membership. The JSON row remains an overlay for
-            // FluenityHub-specific metadata until those fields are migrated.
             storedProjects = databaseProjects
-                .Select(project => mirroredProjects.GetValueOrDefault(project.Path, project))
+                .Select(project => mirroredProjects.TryGetValue(project.Path, out var legacy)
+                    ? project with { Data = MergeProjectMetadata(project.Data, legacy.Data) }
+                    : project)
                 .ToList();
         }
         else if (File.Exists(ProjectsJsonPath))
@@ -107,9 +79,6 @@ public sealed class UnityHubProjectService
 
         var projects = new List<UnityProjectInfo>();
         var showProductNames = _projectSettingsService.GetShowProductNames();
-        var databaseTags = hasDatabaseProjects
-            ? ReadTagsByProjectPath(databaseProjects)
-            : new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var storedProject in storedProjects)
         {
             using var projectDocument = JsonDocument.Parse(storedProject.Data);
@@ -128,6 +97,11 @@ public sealed class UnityHubProjectService
                         ?? System.IO.Path.GetFileName(projectPath)
                     : System.IO.Path.GetFileName(projectPath);
             var version = ReadOptionalString(projectData, "version") ?? "Unknown";
+            if (repairProjectsFile && ParseProjectVersion(projectPath) is { } diskVersion
+                && !string.Equals(diskVersion, "Unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                version = diskVersion;
+            }
             var buildTarget = ReadOptionalString(projectData, "buildTarget") ?? string.Empty;
             var cloudProjectId = ReadOptionalString(projectData, "cloudProjectId");
             var organizationId = ReadOptionalString(projectData, "organizationId");
@@ -144,9 +118,7 @@ public sealed class UnityHubProjectService
             var isSourceControlDisconnected = ReadOptionalBoolean(projectData, "vcsDisconnected");
             var isVersionControlConnected = ReadOptionalBoolean(projectData, "isVersionControlConnected");
             var group = ReadOptionalString(projectData, "group");
-            var tags = databaseTags.TryGetValue(projectPath, out var currentTags)
-                ? currentTags
-                : NormalizeProjectTags(ReadOptionalStringArray(projectData, "tags"));
+            var tags = NormalizeProjectTags(ReadOptionalStringArray(projectData, "tags"));
 
             projects.Add(new UnityProjectInfo
             {
@@ -173,6 +145,29 @@ public sealed class UnityHubProjectService
         }
 
         return projects;
+    }
+
+    internal static string MergeProjectMetadata(string databaseJson, string legacyJson)
+    {
+        var current = JsonNode.Parse(databaseJson)?.AsObject()
+            ?? throw new InvalidDataException("Unity Hub project metadata is not an object.");
+        var legacy = JsonNode.Parse(legacyJson) as JsonObject;
+        if (legacy is null) return databaseJson;
+
+        // Only these fields are still written exclusively to the legacy store.
+        foreach (var field in new[] { "group", "commandLineArguments", "projectPathInsideRepository" })
+        {
+            if (legacy.TryGetPropertyValue(field, out var value)) current[field] = value?.DeepClone();
+        }
+        // FluenityHub marks its local source-control configuration with this path.
+        if (legacy["vcsConfigurationPath"] is JsonValue)
+        {
+            foreach (var field in new[] { "vcsProvider", "vcsConfigurationPath", "organizationName", "repositoryName", "vcsDisconnected" })
+            {
+                if (legacy.TryGetPropertyValue(field, out var value)) current[field] = value?.DeepClone();
+            }
+        }
+        return current.ToJsonString(AppJsonContext.Default.Options);
     }
 
     /// <summary>
@@ -254,7 +249,8 @@ public sealed class UnityHubProjectService
     {
         var content = ReadAllTextShared(ProjectsJsonPath);
         using var document = JsonDocument.Parse(content);
-        if (!document.RootElement.TryGetProperty("data", out var dataElement)
+        if (document.RootElement.ValueKind != JsonValueKind.Object
+            || !document.RootElement.TryGetProperty("data", out var dataElement)
             || dataElement.ValueKind != JsonValueKind.Object)
         {
             throw new InvalidDataException("Unity Hub projects file is missing the 'data' object.");
@@ -263,27 +259,6 @@ public sealed class UnityHubProjectService
         return dataElement.EnumerateObject()
             .Select(static property => new StoredProject(property.Name, property.Value.GetRawText()))
             .ToList();
-    }
-
-    private static Dictionary<string, List<string>> ReadTagsByProjectPath(
-        IEnumerable<StoredProject> projects)
-    {
-        var tagsByPath = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var project in projects)
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(project.Data);
-                tagsByPath[project.Path] = NormalizeProjectTags(
-                    ReadOptionalStringArray(document.RootElement, "tags"));
-            }
-            catch (JsonException)
-            {
-                // A corrupt database row must not hide the remaining projects.
-            }
-        }
-
-        return tagsByPath;
     }
 
     private static bool TryReadProjectsFromDatabase(out List<StoredProject> projects)
@@ -297,7 +272,7 @@ public sealed class UnityHubProjectService
         try
         {
             using var connection = OpenHubDatabase(SqliteOpenMode.ReadOnly);
-            if (!HasProjectsTable(connection))
+            if (!HasProjectsTable(connection) || !HasProjectsMigrationMarker(connection))
             {
                 return false;
             }
@@ -307,17 +282,24 @@ public sealed class UnityHubProjectService
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
-                projects.Add(new StoredProject(reader.GetString(0), reader.GetString(1)));
+                if (reader.IsDBNull(0) || reader.IsDBNull(1)) continue;
+                var data = reader.GetString(1);
+                try
+                {
+                    using var document = JsonDocument.Parse(data);
+                    if (document.RootElement.ValueKind == JsonValueKind.Object)
+                        projects.Add(new StoredProject(reader.GetString(0), data));
+                }
+                catch (JsonException)
+                {
+                    System.Diagnostics.Trace.TraceWarning("Skipped invalid Unity Hub project metadata.");
+                }
             }
-
-            // An empty table becomes authoritative only after Unity Hub's
-            // one-time JSON migration has completed.
-            return projects.Count > 0 || HasProjectsMigrationMarker(connection);
+            return true;
         }
-        catch (SqliteException)
+        catch (SqliteException ex)
         {
-            projects = [];
-            return false;
+            throw new InvalidDataException("Unity Hub's project database could not be read. Wait for Unity Hub to finish its current operation and refresh.", ex);
         }
     }
 
@@ -337,7 +319,7 @@ public sealed class UnityHubProjectService
         try
         {
             using var connection = OpenHubDatabase(SqliteOpenMode.ReadWrite);
-            if (!HasProjectsTable(connection))
+            if (!HasProjectsTable(connection) || !HasProjectsMigrationMarker(connection))
             {
                 return null;
             }
@@ -352,9 +334,7 @@ public sealed class UnityHubProjectService
                 if (storedData is null)
                 {
                     ExecuteNonQuery(connection, "ROLLBACK");
-                    return HasProjectsMigrationMarker(connection) || HasAnyProjects(connection)
-                        ? false
-                        : null;
+                    return false;
                 }
 
                 var projectObject = JsonNode.Parse(storedData)?.AsObject();
@@ -430,8 +410,7 @@ public sealed class UnityHubProjectService
         try
         {
             using var connection = OpenHubDatabase(SqliteOpenMode.ReadWrite);
-            if (!HasProjectsTable(connection)
-                || (!HasProjectsMigrationMarker(connection) && !HasAnyProjects(connection)))
+            if (!HasProjectsTable(connection) || !HasProjectsMigrationMarker(connection))
             {
                 return null;
             }
@@ -532,8 +511,7 @@ public sealed class UnityHubProjectService
         try
         {
             using var connection = OpenHubDatabase(SqliteOpenMode.ReadWrite);
-            if (!HasProjectsTable(connection)
-                || (!HasProjectsMigrationMarker(connection) && !HasAnyProjects(connection)))
+            if (!HasProjectsTable(connection) || !HasProjectsMigrationMarker(connection))
             {
                 return null;
             }
@@ -578,6 +556,7 @@ public sealed class UnityHubProjectService
         {
             DataSource = HubDatabasePath,
             Mode = mode,
+            Pooling = false,
             DefaultTimeout = 5
         }.ToString());
         connection.Open();
@@ -594,13 +573,6 @@ public sealed class UnityHubProjectService
             WHERE type = 'table' AND name = 'projects'
             """;
         return Convert.ToInt64(command.ExecuteScalar()) > 0;
-    }
-
-    private static bool HasAnyProjects(SqliteConnection connection)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT EXISTS(SELECT 1 FROM projects LIMIT 1)";
-        return Convert.ToInt64(command.ExecuteScalar()) != 0;
     }
 
     private static bool HasProjectsMigrationMarker(SqliteConnection connection)
@@ -620,7 +592,7 @@ public sealed class UnityHubProjectService
         markerCommand.CommandText = """
             SELECT EXISTS(
                 SELECT 1 FROM meta
-                WHERE key = 'projects_json_migrated'
+                WHERE key = 'projects_json_migrated' AND value = '1'
             )
             """;
         return Convert.ToInt64(markerCommand.ExecuteScalar()) != 0;
@@ -1092,7 +1064,7 @@ public sealed class UnityHubProjectService
         try
         {
             using var connection = OpenHubDatabase(SqliteOpenMode.ReadWrite);
-            if (!HasProjectsTable(connection))
+            if (!HasProjectsTable(connection) || !HasProjectsMigrationMarker(connection))
             {
                 return null;
             }
@@ -1107,9 +1079,7 @@ public sealed class UnityHubProjectService
                 if (storedData is null)
                 {
                     ExecuteNonQuery(connection, "ROLLBACK");
-                    return HasProjectsMigrationMarker(connection) || HasAnyProjects(connection)
-                        ? false
-                        : null;
+                    return false;
                 }
 
                 var projectObject = JsonNode.Parse(storedData)?.AsObject();

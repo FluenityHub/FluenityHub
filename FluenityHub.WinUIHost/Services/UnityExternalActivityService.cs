@@ -35,16 +35,30 @@ internal static class UnityExternalActivityService
                 if (state != "failed" && IsInterrupted(reader.IsDBNull(4) ? null : reader.GetInt32(4), updated)) status = "Interrupted";
                 if (status == "Downloading" && total > 0) status += $" {Math.Clamp(done * 100d / total, 0, 100):0}%";
                 if (state == "failed" && !reader.IsDBNull(6)) status += $" ({reader.GetString(6)})";
-                activities.Add(new($"Unity {version}", status));
+                activities.Add(new($"Unity {version}", status,
+                    $"download:{version}:{updated}:{state}",
+                    state == "failed" || status == "Interrupted"));
             }
             reader.Close();
             command.CommandText = "SELECT version, phase, pid, updated_at FROM installs LIMIT 1";
             using var installs = command.ExecuteReader();
             if (installs.Read())
             {
-                var status = IsInterrupted(installs.IsDBNull(2) ? null : installs.GetInt32(2), installs.GetInt64(3))
-                    ? "Interrupted" : installs.GetString(1) == "queued" ? "Waiting to install" : "Installing";
-                activities.Insert(0, new($"Unity {installs.GetString(0)}", status));
+                var phase = installs.GetString(1);
+                var updated = installs.GetInt64(3);
+                var terminalStatus = phase.ToLowerInvariant() switch
+                {
+                    "failed" or "error" => "Failed",
+                    "canceled" or "cancelled" => "Canceled",
+                    "completed" or "complete" or "succeeded" or "success" => "Completed",
+                    _ => null
+                };
+                var status = terminalStatus ?? (IsInterrupted(installs.IsDBNull(2) ? null : installs.GetInt32(2), updated)
+                    ? "Interrupted" : phase == "queued" ? "Waiting to install" : "Installing");
+                var version = installs.GetString(0);
+                activities.Insert(0, new($"Unity {version}", status,
+                    $"install:{version}:{updated}:{phase}",
+                    terminalStatus is not null || status == "Interrupted"));
             }
             return (IReadOnlyList<UnityExternalActivityInfo>)activities;
         }, cancellationToken);

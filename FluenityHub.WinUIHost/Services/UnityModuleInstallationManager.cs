@@ -1263,12 +1263,14 @@ public sealed class UnityModuleInstallationManager
             {
                 module.Phase = phase;
                 module.Message = message;
-                // Unity CLI's pct value is for the whole command, not the
-                // individual module named in msg. Keep the active module
-                // indeterminate and expose pct only on the operation summary.
-                module.Percentage = null;
-                module.BytesReceived = progress.BytesReceived;
-                module.TotalBytes = progress.TotalBytes;
+                // Command-level pct must not be displayed as a module percentage.
+                module.Percentage = progress.IsItemProgress || job.Modules.Count == 1
+                    ? ClampPercentage(progress.Percentage) : null;
+                if (progress.IsItemProgress)
+                {
+                    module.BytesReceived = progress.BytesReceived;
+                    module.TotalBytes = progress.TotalBytes;
+                }
                 module.IsCompleted = phase.Equals("Installed", StringComparison.OrdinalIgnoreCase)
                     || phase.Equals("Completed", StringComparison.OrdinalIgnoreCase);
                 module.HasError = false;
@@ -1299,6 +1301,10 @@ public sealed class UnityModuleInstallationManager
         InstallationJob job,
         UnityModuleInstallProgress progress)
     {
+        if (string.IsNullOrWhiteSpace(progress.ModuleId) && string.IsNullOrWhiteSpace(progress.ModuleName)
+            && progress.Message.Contains(',')
+            && (progress.Message.StartsWith("Downloading ", StringComparison.OrdinalIgnoreCase)
+                || progress.Message.StartsWith("Installing ", StringComparison.OrdinalIgnoreCase))) return null;
         var identifier = FirstNonEmpty(
             progress.ModuleId,
             progress.ModuleName,
@@ -1442,29 +1448,24 @@ public sealed class UnityModuleInstallationManager
         InstallationJob job,
         UnityModuleInstallProgress fallbackProgress)
     {
-        if (fallbackProgress.Percentage is not null)
+        if (!fallbackProgress.IsItemProgress)
         {
-            var reportedPercentage = ClampPercentage(fallbackProgress.Percentage);
-            // Unity CLI percentages are phase-local and can legitimately reset
-            // when downloading transitions to installation. Reflect the current
-            // phase instead of freezing the UI at a previous 100% value.
-            job.Percentage = reportedPercentage;
+            job.Percentage = ClampPercentage(fallbackProgress.Percentage);
+            job.BytesReceived = fallbackProgress.BytesReceived;
+            job.TotalBytes = fallbackProgress.TotalBytes;
         }
         else
         {
-            job.Percentage = null;
+            var measurable = job.Modules.Count > 0 && job.Modules.All(module => module.TotalBytes is > 0);
+            job.TotalBytes = measurable ? job.Modules.Sum(module => module.TotalBytes.GetValueOrDefault()) : null;
+            job.BytesReceived = measurable ? job.Modules.Sum(module => module.IsCompleted
+                ? module.TotalBytes.GetValueOrDefault() : Math.Min(module.BytesReceived ?? 0, module.TotalBytes.GetValueOrDefault())) : null;
+            job.Percentage = job.TotalBytes is > 0
+                ? job.BytesReceived * 100d / job.TotalBytes : null;
         }
-
-        var receivedValues = job.Modules
-            .Where(module => module.BytesReceived is not null)
-            .Select(module => module.BytesReceived!.Value)
-            .ToArray();
-        var totalValues = job.Modules
-            .Where(module => module.TotalBytes is not null)
-            .Select(module => module.TotalBytes!.Value)
-            .ToArray();
-        job.BytesReceived = receivedValues.Length > 0 ? receivedValues.Sum() : fallbackProgress.BytesReceived;
-        job.TotalBytes = totalValues.Length > 0 ? totalValues.Sum() : fallbackProgress.TotalBytes;
+        if (fallbackProgress.Percentage is null) job.Percentage = null;
+        // Payload verification still has to finish before the operation succeeds.
+        if (job.Percentage is >= 100) job.Percentage = 99;
     }
 
     private void UpdateJob(

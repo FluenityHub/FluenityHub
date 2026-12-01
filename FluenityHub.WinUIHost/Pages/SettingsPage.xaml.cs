@@ -637,10 +637,14 @@ public sealed partial class SettingsPage : Page
     private void RefreshUnityCliStatus()
     {
         var status = _unityCliToolService.GetStatus();
+        UnityCliStableChannelItem.IsChecked = _unityCliToolService.ReleaseChannel == "stable";
+        UnityCliExperimentalChannelItem.IsChecked = _unityCliToolService.ReleaseChannel == "beta";
+        UnityCliMoreButton.Visibility = Visibility.Visible;
+        UnityCliRemoveMenuItem.IsEnabled = !_isUnityCliBusy && status.IsInstalled;
         if (status.IsInstalled)
         {
             UnityCliDescriptionTextBlock.Text =
-                $"Unity CLI {status.Version} ({UnityCliToolService.ReleaseChannelDisplayName} channel) - Managed by FluenityHub.";
+                $"Unity CLI {status.Version}. Updates: {_unityCliToolService.ReleaseChannelDisplayName}.";
             UnityCliActionTextBlock.Text = "Check for updates";
             UnityCliMoreButton.Visibility = Visibility.Visible;
         }
@@ -649,11 +653,28 @@ public sealed partial class SettingsPage : Page
             UnityCliDescriptionTextBlock.Text =
                 "Install Unity's standalone CLI on demand to manage Editor modules without opening Unity Hub.";
             UnityCliActionTextBlock.Text = "Install";
-            UnityCliMoreButton.Visibility = Visibility.Collapsed;
         }
     }
 
     private async void OnUnityCliActionClick(object sender, RoutedEventArgs e)
+        => await InstallUnityCliAsync(_unityCliToolService.ReleaseChannel, switchChannel: false);
+
+    private async void OnUnityCliChannelClick(object sender, RoutedEventArgs e)
+    {
+        if (_isInitializing || _isUnityCliBusy || sender is not RadioMenuFlyoutItem { Tag: string channel }) return;
+        if (channel == _unityCliToolService.ReleaseChannel) return;
+        if (UnityModuleInstallationManager.Instance.HasActiveOperations)
+        {
+            SetUnityCliBusy(true);
+            RefreshUnityCliStatus();
+            SetUnityCliBusy(false);
+            ShowUnityCliStatus("Finish or cancel the current installation before changing the Unity CLI channel.", InfoBarSeverity.Warning);
+            return;
+        }
+        await InstallUnityCliAsync(channel, switchChannel: true);
+    }
+
+    private async Task InstallUnityCliAsync(string channel, bool switchChannel)
     {
         if (_isUnityCliBusy)
         {
@@ -668,33 +689,32 @@ public sealed partial class SettingsPage : Page
         var cancellationToken = operationCancellation.Token;
         try
         {
+            var current = _unityCliToolService.GetStatus();
+            if (switchChannel && !await ConfirmUnityCliChannelSwitchAsync(channel, current.IsInstalled)) return;
             SetUnityCliOperationStatus("Checking the latest release…");
             UnityCliActionTextBlock.Text = "Checking…";
 
-            var release = await _unityCliToolService.GetLatestReleaseAsync(cancellationToken);
-            var current = _unityCliToolService.GetStatus();
-            if (current.IsInstalled
+            var release = await _unityCliToolService.GetLatestReleaseAsync(channel, cancellationToken);
+            if (!switchChannel && current.IsInstalled
                 && !UnityCliToolService.IsReleaseNewer(current.Version, release.Version))
             {
                 var statusMessage = current.Version?.Equals(
                     release.Version,
                     StringComparison.OrdinalIgnoreCase) == true
-                        ? $"Unity CLI {release.Version} is the latest {UnityCliToolService.ReleaseChannelDisplayName} release."
-                        : $"Unity CLI {current.Version} is newer than the latest published {UnityCliToolService.ReleaseChannelDisplayName} release ({release.Version}).";
+                        ? $"Unity CLI {release.Version} is the latest {UnityCliToolService.GetChannelDisplayName(channel)} release."
+                        : $"Unity CLI {current.Version} is newer than the latest published {UnityCliToolService.GetChannelDisplayName(channel)} release ({release.Version}).";
                 ShowUnityCliStatus(statusMessage, InfoBarSeverity.Success);
                 return;
             }
 
-            var verb = current.IsInstalled ? "Update" : "Install";
+            var verb = current.IsInstalled ? switchChannel ? "Reinstall" : "Update" : "Install";
             SetUnityCliOperationStatus($"{verb} available: Unity CLI {release.Version}");
-            if (!await ConfirmUnityCliInstallAsync(release, verb))
+            if (!switchChannel && !await ConfirmUnityCliInstallAsync(release, verb))
             {
                 return;
             }
 
-            var operationText = verb.Equals("Update", StringComparison.Ordinal)
-                ? "Updating"
-                : "Installing";
+            var operationText = verb == "Update" ? "Updating" : verb == "Reinstall" ? "Reinstalling" : "Installing";
             UnityCliActionTextBlock.Text = $"{operationText}…";
             SetUnityCliOperationStatus($"{operationText} Unity CLI…");
             var progress = new Progress<UnityCliDownloadProgress>(value =>
@@ -730,6 +750,7 @@ public sealed partial class SettingsPage : Page
             }
 
             operationCancellation.Dispose();
+            RefreshUnityCliStatus();
             SetUnityCliBusy(false);
         }
     }
@@ -808,7 +829,8 @@ public sealed partial class SettingsPage : Page
         var details = new StackPanel { Spacing = 8 };
         details.Children.Add(new TextBlock
         {
-            Text = $"Unity CLI {release.Version} will be downloaded directly from Unity.",
+            Text = $"Unity CLI {release.Version} from the {UnityCliToolService.GetChannelDisplayName(release.ReleaseChannel)} channel will be installed. Your Unity account and projects will not be removed."
+                + (release.ReleaseChannel == "beta" ? " Experimental releases may be unstable." : string.Empty),
             TextWrapping = TextWrapping.Wrap
         });
         details.Children.Add(new TextBlock
@@ -845,9 +867,32 @@ public sealed partial class SettingsPage : Page
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
+    private async Task<bool> ConfirmUnityCliChannelSwitchAsync(string channel, bool isInstalled)
+    {
+        if (XamlRoot is null) return false;
+        var verb = isInstalled ? "Reinstall" : "Install";
+        var dialog = new ContentDialog
+        {
+            Title = $"{verb} Unity CLI?",
+            Content = new TextBlock
+            {
+                Text = $"Unity CLI will be installed from the {UnityCliToolService.GetChannelDisplayName(channel)} channel. Your Unity account and projects will not be removed."
+                    + (channel == "beta" ? " Experimental releases may be unstable." : string.Empty),
+                TextWrapping = TextWrapping.Wrap
+            },
+            PrimaryButtonText = verb,
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = XamlRoot,
+            RequestedTheme = ActualTheme
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
     private void SetUnityCliBusy(bool isBusy)
     {
         _isUnityCliBusy = isBusy;
+        UnityCliChannelMenu.IsEnabled = !isBusy;
         UnityCliActionButton.IsEnabled = !isBusy;
         UnityCliMoreButton.IsEnabled = !isBusy;
         UnityCliRemoveMenuItem.IsEnabled = !isBusy;

@@ -54,6 +54,7 @@ public sealed class AppSettingsStore
                 var current = Load();
                 if (!updateGitAccounts) settings.GitAccounts = current.GitAccounts;
                 settings.DismissedWarnings = current.DismissedWarnings;
+                settings.DismissedUnityActivityIds = current.DismissedUnityActivityIds;
             }
             Write(settings);
         }

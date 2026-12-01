@@ -164,7 +164,8 @@ public sealed partial class EditorsPage : Page
                 var ownVersions = _moduleInstallationManager.ActiveOperations
                     .Select(operation => $"Unity {operation.EditorVersion}").ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var activities = (await UnityExternalActivityService.ReadAsync(cancellation))
-                    .Where(activity => !ownVersions.Contains(activity.Title)).ToArray();
+                    .Where(activity => !ownVersions.Contains(activity.Title)
+                        && (!activity.CanDismiss || !_settings.DismissedUnityActivityIds.Contains(activity.ActivityId))).ToArray();
                 cancellation.ThrowIfCancellationRequested();
                 if (!ExternalActivities.SequenceEqual(activities))
                 {
@@ -202,6 +203,28 @@ public sealed partial class EditorsPage : Page
         {
             _externalRefreshTimer.Start();
             OnExternalRefreshTick(this, EventArgs.Empty);
+        }
+    }
+
+    private void OnDismissExternalActivityClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: UnityExternalActivityInfo { CanDismiss: true } activity }) return;
+        try
+        {
+            _settingsStore.UpdatePreferences(settings =>
+            {
+                if (!settings.DismissedUnityActivityIds.Contains(activity.ActivityId))
+                    settings.DismissedUnityActivityIds.Add(activity.ActivityId);
+                if (settings.DismissedUnityActivityIds.Count > 256)
+                    settings.DismissedUnityActivityIds.RemoveRange(0, settings.DismissedUnityActivityIds.Count - 256);
+            });
+            _settings = _settingsStore.Load();
+            ExternalActivities.Remove(activity);
+            ExternalActivityExpander.Visibility = ExternalActivities.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            ShowStatus("Activity could not be dismissed", ex.Message, InfoBarSeverity.Error);
         }
     }
 
@@ -358,7 +381,16 @@ public sealed partial class EditorsPage : Page
         var busyEditorVersions = _moduleInstallationManager.ActiveOperations
             .Select(operation => operation.EditorVersion)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var allProjects = _projectService.GetRecentProjects();
+        List<UnityProjectInfo> allProjects;
+        try
+        {
+            allProjects = _projectService.GetRecentProjects();
+        }
+        catch (IOException ex)
+        {
+            ShowStatus(ex.Message, InfoBarSeverity.Error);
+            return;
+        }
         var filteredList = filteredEditors
             .Select(editor => new EditorListItem
             {
@@ -1225,7 +1257,8 @@ public sealed partial class EditorsPage : Page
                 : activeOperations.Sum(operation =>
                     (operation.Percentage ?? 0) * Math.Max(operation.DownloadSizeBytes, 1))
                   / weightedTotal;
-            var hasKnownProgress = activeOperations.Any(operation => operation.Percentage is not null);
+            var hasKnownProgress = activeOperations.All(operation => operation.Percentage is not null)
+                && activeOperations.All(operation => operation.Phase == current.Phase);
 
             DownloadsSummaryTextBlock.Text = activeOperations.Count == 1
                 ? current.Phase
