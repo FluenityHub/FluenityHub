@@ -10,7 +10,7 @@ public sealed record AppUpdateInfo(
 
 public static class AppUpdateService
 {
-    public const string CurrentVersion = "1.3.0";
+    public const string CurrentVersion = "1.3.1";
     internal const string ReleasesUrl = "https://github.com/FluenityHub/FluenityHub/releases";
     private const string ApiUrl = "https://api.github.com/repos/FluenityHub/FluenityHub/releases";
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 2 * 1024 * 1024 };

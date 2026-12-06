@@ -889,6 +889,7 @@ public sealed partial class MainWindow : Window
             cancellationToken.ThrowIfCancellationRequested();
             if (state.SessionState == "unavailable")
             {
+                if (_unityAccountState is null) UpdateUnityAccountState(state);
                 ShowAccountStatus("Unity account unavailable", state.Message);
                 return;
             }
@@ -903,6 +904,9 @@ public sealed partial class MainWindow : Window
             // Preserve the last known identity when the shared store is briefly
             // unavailable instead of incorrectly switching the title bar to a
             // signed-out state.
+            if (_unityAccountState is null)
+                UpdateUnityAccountState(new(new UnityCliToolService().GetStatus().IsInstalled,
+                    false, string.Empty, string.Empty, string.Empty, ex.Message) { SessionState = "unavailable" });
             ShowAccountStatus("Unity account unavailable", ex.Message);
         }
     }

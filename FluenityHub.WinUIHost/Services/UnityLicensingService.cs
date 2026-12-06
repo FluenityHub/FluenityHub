@@ -168,25 +168,9 @@ public sealed class UnityLicensingService
         var cli = new UnityCliToolService().GetStatus();
         if (cli.IsInstalled)
         {
-            var result = await UnityCliCommandService.RunAsync(["license", "list"], cancellationToken);
+            var result = await UnityCliCommandService.RunAsync(["license"], cancellationToken);
             if (!result.Succeeded) throw new IOException(result.Message);
-            if (result.Data.ValueKind != JsonValueKind.Array)
-                throw new InvalidDataException("Unity returned unreadable license information.");
-            var cliLicenses = new List<UnityLicenseInfo>();
-            if (result.Succeeded && result.Data.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var row in result.Data.EnumerateArray())
-                {
-                    if (row.ValueKind != JsonValueKind.Object) continue;
-                    var fields = row.EnumerateObject()
-                        .Where(p => !IsSensitiveField(p.Name) && p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number)
-                        .ToDictionary(p => p.Name, p => p.Value.ToString(), StringComparer.OrdinalIgnoreCase);
-                    var name = FindValue(fields.ToList(), "product", "productName", "name") ?? "Unity license";
-                    var type = FindValue(fields.ToList(), "type", "licenseType") ?? "Active on this device";
-                    cliLicenses.Add(new(CleanLicenseName(name), type, string.Join(Environment.NewLine,
-                        fields.Where(p => p.Value != name && p.Value != type).Select(p => $"{p.Key}: {p.Value}"))));
-                }
-            }
+            var cliLicenses = ParseCliLicenses(result.Data);
             return new(true, cli.ExecutablePath ?? string.Empty, $"Unity CLI {cli.Version}", cliLicenses,
                 cliLicenses.Count == 0 ? "No active Unity licenses were found." : $"{cliLicenses.Count} active Unity licenses found.");
         }
@@ -244,6 +228,36 @@ public sealed class UnityLicensingService
                 : licenses.Count == 0
                 ? "No active Unity licenses were found for this Windows user."
                 : $"{licenses.Count} active Unity license{(licenses.Count == 1 ? string.Empty : "s")} found.");
+    }
+
+    private static List<UnityLicenseInfo> ParseCliLicenses(JsonElement data)
+    {
+        if (data.ValueKind == JsonValueKind.Object)
+        {
+            var arrays = data.EnumerateObject().Where(property => property.Value.ValueKind == JsonValueKind.Array).ToArray();
+            if (arrays.Length != 1)
+                throw new InvalidDataException("Unity returned ambiguous or unsupported license information.");
+            data = arrays[0].Value;
+        }
+        if (data.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("Unity returned unreadable license information.");
+
+        var licenses = new List<UnityLicenseInfo>();
+        foreach (var row in data.EnumerateArray())
+        {
+            if (row.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Unity returned an unsupported license entry.");
+            var fields = row.EnumerateObject()
+                .Where(p => !IsSensitiveField(p.Name) && p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number)
+                .ToDictionary(p => p.Name, p => p.Value.ToString(), StringComparer.OrdinalIgnoreCase);
+            var name = FindValue(fields.ToList(), "product", "productName", "name");
+            if (string.IsNullOrWhiteSpace(name))
+                throw new InvalidDataException("Unity returned an unsupported license entry without a product name.");
+            var type = FindValue(fields.ToList(), "type", "licenseType") ?? "Active on this device";
+            licenses.Add(new(CleanLicenseName(name), type, string.Join(Environment.NewLine,
+                fields.Where(p => p.Value != name && p.Value != type).Select(p => $"{p.Key}: {p.Value}"))));
+        }
+        return licenses;
     }
 
     private static string? FindLicensingClient()

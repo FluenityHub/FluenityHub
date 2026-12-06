@@ -680,6 +680,11 @@ public sealed partial class SettingsPage : Page
         {
             return;
         }
+        if (UnityModuleInstallationManager.Instance.HasActiveOperations)
+        {
+            ShowUnityCliStatus("Finish or cancel the current installation before changing Unity CLI.", InfoBarSeverity.Warning);
+            return;
+        }
 
         SetUnityCliBusy(true);
         _unityCliOperationCancellation?.Cancel();
@@ -690,12 +695,13 @@ public sealed partial class SettingsPage : Page
         try
         {
             var current = _unityCliToolService.GetStatus();
+            var verified = !current.IsInstalled || await _unityCliToolService.GetVerifiedExecutablePathAsync(cancellationToken) is not null;
             if (switchChannel && !await ConfirmUnityCliChannelSwitchAsync(channel, current.IsInstalled)) return;
             SetUnityCliOperationStatus("Checking the latest release…");
             UnityCliActionTextBlock.Text = "Checking…";
 
             var release = await _unityCliToolService.GetLatestReleaseAsync(channel, cancellationToken);
-            if (!switchChannel && current.IsInstalled
+            if (!switchChannel && current.IsInstalled && verified
                 && !UnityCliToolService.IsReleaseNewer(current.Version, release.Version))
             {
                 var statusMessage = current.Version?.Equals(
@@ -707,7 +713,7 @@ public sealed partial class SettingsPage : Page
                 return;
             }
 
-            var verb = current.IsInstalled ? switchChannel ? "Reinstall" : "Update" : "Install";
+            var verb = current.IsInstalled ? switchChannel || !verified ? "Reinstall" : "Update" : "Install";
             SetUnityCliOperationStatus($"{verb} available: Unity CLI {release.Version}");
             if (!switchChannel && !await ConfirmUnityCliInstallAsync(release, verb))
             {
@@ -895,7 +901,7 @@ public sealed partial class SettingsPage : Page
         UnityCliChannelMenu.IsEnabled = !isBusy;
         UnityCliActionButton.IsEnabled = !isBusy;
         UnityCliMoreButton.IsEnabled = !isBusy;
-        UnityCliRemoveMenuItem.IsEnabled = !isBusy;
+        UnityCliRemoveMenuItem.IsEnabled = !isBusy && _unityCliToolService.GetStatus().IsInstalled;
         UnityCliActionProgressRing.IsActive = isBusy;
         UnityCliActionProgressRing.Visibility = isBusy
             ? Visibility.Visible

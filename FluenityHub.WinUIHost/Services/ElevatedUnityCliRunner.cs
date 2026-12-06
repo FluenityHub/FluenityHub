@@ -255,6 +255,9 @@ internal static partial class ElevatedUnityCliRunner
             }
 
             using var process = new Process { StartInfo = startInfo };
+            if (File.Exists(cancelPath)) throw new OperationCanceledException("The Unity CLI operation was canceled.");
+            await UnityCliCommandCatalog.ApplyAsync(startInfo, CancellationToken.None);
+            if (File.Exists(cancelPath)) throw new OperationCanceledException("The Unity CLI operation was canceled.");
             if (!process.Start())
             {
                 throw new InvalidOperationException("Unity CLI could not be started.");
@@ -410,8 +413,10 @@ internal static partial class ElevatedUnityCliRunner
                 case "--reinstall":
                 case "--force":
                 case "--no-childModules":
+                case "--no-child-modules":
                 case "--cm":
                 case "--childModules":
+                case "--child-modules":
                 case "--accept-eula":
                 case "--yes":
                 case "--non-interactive":
@@ -489,8 +494,10 @@ internal static partial class ElevatedUnityCliRunner
                 case "--force":
                 case "-f":
                 case "--no-childModules":
+                case "--no-child-modules":
                 case "--cm":
                 case "--childModules":
+                case "--child-modules":
                 case "--accept-eula":
                 case "--yes":
                 case "-y":

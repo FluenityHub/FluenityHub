@@ -34,6 +34,9 @@ internal static class UnityCliCommandService
         startInfo.ArgumentList.Add("--non-interactive");
         startInfo.ArgumentList.Add("--no-log-proxy");
         foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
+        try { await UnityCliCommandCatalog.ApplyAsync(startInfo, cancellationToken); }
+        catch (InvalidDataException error) { return new(false, default, error.Message); }
+        catch (TimeoutException error) { return new(false, default, error.Message); }
         using var process = new Process { StartInfo = startInfo };
         var output = new StringBuilder();
         var outputSync = new object();
@@ -90,7 +93,8 @@ internal static class UnityCliCommandService
             using var document = JsonDocument.Parse(json);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return false;
-            if (!root.TryGetProperty("success", out var success)) return false;
+            if (!root.TryGetProperty("success", out var success)
+                || success.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
             var succeeded = exitCode == 0 && success.ValueKind == JsonValueKind.True;
             var data = root.TryGetProperty("data", out var value) ? value.Clone() : default;
             var message = succeeded ? string.Empty : "Unity could not complete the operation.";

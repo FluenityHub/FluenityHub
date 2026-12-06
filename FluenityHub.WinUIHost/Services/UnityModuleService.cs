@@ -325,7 +325,7 @@ public sealed class UnityModuleService
 
         if (reinstall)
         {
-            cliArguments.Add("--no-childModules");
+            cliArguments.Add("--no-child-modules");
         }
 
         if (!reinstall
@@ -693,6 +693,7 @@ public sealed class UnityModuleService
             discoveryTimeout.Token);
         try
         {
+            await UnityCliCommandCatalog.ApplyAsync(startInfo, discoveryCancellation.Token);
             if (!process.Start())
             {
                 return EditorRegistrationStatus.Unknown;
@@ -823,6 +824,7 @@ public sealed class UnityModuleService
             registrationTimeout.Token);
         try
         {
+            await UnityCliCommandCatalog.ApplyAsync(startInfo, registrationCancellation.Token);
             if (!process.Start())
             {
                 return new UnityModuleInstallResult(

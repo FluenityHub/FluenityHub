@@ -51,3 +51,10 @@ project.lock.json
 
 # Keep checked-in publish profiles; exclude user-specific variants.
 *.pubxml.user
+
+# Local release tooling, verification output, and private signing material
+.release-tools/
+.verification/
+*.pfx
+*.p12
+certificate-password.clixml

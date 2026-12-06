@@ -32,6 +32,7 @@ public sealed class UnityCliToolService
 {
     private const long MaximumBinaryBytes = 256L * 1024 * 1024;
     private const int MaximumManifestBytes = 1024 * 1024;
+    private static readonly SemaphoreSlim InstallationGate = new(1, 1);
     public string ReleaseChannel => ReadState()?.ReleaseChannel == "beta" ? "beta" : "stable";
     public string ReleaseChannelDisplayName => GetChannelDisplayName(ReleaseChannel);
     private const string CdnBaseUrl = "https://public-cdn.cloud.unity3d.com/hub/prod/cli/";
@@ -66,8 +67,6 @@ public sealed class UnityCliToolService
         "FluenityHub",
         "Tools",
         "UnityCLI");
-
-    private static string StateFilePath => Path.Combine(ToolRootPath, "current.json");
 
     public UnityCliStatus GetStatus()
     {
@@ -401,6 +400,14 @@ public sealed class UnityCliToolService
         IProgress<UnityCliDownloadProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        await InstallationGate.WaitAsync(cancellationToken);
+        try { return await InstallCoreAsync(release, progress, cancellationToken); }
+        finally { InstallationGate.Release(); }
+    }
+
+    private static async Task<UnityCliStatus> InstallCoreAsync(
+        UnityCliReleaseInfo release, IProgress<UnityCliDownloadProgress>? progress, CancellationToken cancellationToken)
+    {
         NetworkConnectivityService.Current.EnsureCanAttemptInternet();
         ValidateRelease(release);
         _ = GetManifestUri(release.ReleaseChannel);
@@ -415,8 +422,9 @@ public sealed class UnityCliToolService
             var existingHash = await ComputeSha256Async(destinationPath, cancellationToken);
             if (existingHash.Equals(release.Sha256, StringComparison.OrdinalIgnoreCase))
             {
-                await ValidateCompatibilityAsync(destinationPath, cancellationToken);
-                WriteState(new UnityCliState(release.Version, release.Sha256, release.ReleaseChannel));
+                await UnityCliCompatibilityService.ValidateAsync(destinationPath, release.Version, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                UnityCliInstallationStorage.Commit(ToolRootPath, new UnityCliState(release.Version, release.Sha256, release.ReleaseChannel));
                 DeleteOldVersions(release.Version);
                 return new UnityCliStatus(true, release.Version, destinationPath);
             }
@@ -485,9 +493,9 @@ public sealed class UnityCliToolService
                     "Unity CLI verification failed because the SHA-256 checksum did not match.");
             }
 
-            await ValidateCompatibilityAsync(temporaryPath, cancellationToken);
-            File.Move(temporaryPath, destinationPath, overwrite: true);
-            WriteState(new UnityCliState(release.Version, release.Sha256, release.ReleaseChannel));
+            await UnityCliCompatibilityService.ValidateAsync(temporaryPath, release.Version, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            UnityCliInstallationStorage.Commit(ToolRootPath, new UnityCliState(release.Version, release.Sha256, release.ReleaseChannel), temporaryPath);
             DeleteOldVersions(release.Version);
             return new UnityCliStatus(true, release.Version, destinationPath);
         }
@@ -499,6 +507,13 @@ public sealed class UnityCliToolService
     }
 
     public void Remove()
+    {
+        if (!InstallationGate.Wait(0)) throw new InvalidOperationException("Wait for the current Unity CLI operation to finish.");
+        try { RemoveCore(); }
+        finally { InstallationGate.Release(); }
+    }
+
+    private static void RemoveCore()
     {
         var root = Path.GetFullPath(ToolRootPath);
         var expectedParent = Path.GetFullPath(Path.Combine(
@@ -532,86 +547,8 @@ public sealed class UnityCliToolService
         return Convert.ToHexString(hash);
     }
 
-    private static async Task ValidateCompatibilityAsync(
-        string executablePath,
-        CancellationToken cancellationToken)
-    {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = executablePath,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        UnityCliPrivacy.Apply(startInfo);
-        startInfo.ArgumentList.Add("install-modules");
-        startInfo.ArgumentList.Add("--help");
-
-        using var process = new Process { StartInfo = startInfo };
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        try
-        {
-            if (!process.Start())
-            {
-                throw new InvalidDataException("The downloaded Unity CLI could not be started.");
-            }
-
-            var standardOutput = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            var standardError = process.StandardError.ReadToEndAsync(timeout.Token);
-            await process.WaitForExitAsync(timeout.Token);
-            var output = $"{await standardOutput}\n{await standardError}";
-            if (process.ExitCode != 0
-                || !output.Contains("--editor-version", StringComparison.OrdinalIgnoreCase)
-                || !output.Contains("--module", StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidDataException(
-                    "This Unity CLI release is not compatible with FluenityHub module installation.");
-            }
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            TryTerminate(process);
-            throw new TimeoutException("Unity CLI compatibility validation timed out.");
-        }
-        catch
-        {
-            TryTerminate(process);
-            throw;
-        }
-    }
-
     private static UnityCliState? ReadState()
-    {
-        if (!File.Exists(StateFilePath))
-        {
-            return null;
-        }
-
-        return JsonSerializer.Deserialize(
-            File.ReadAllText(StateFilePath),
-            RuntimeJsonContext.Default.UnityCliState);
-    }
-
-    private static void WriteState(UnityCliState state)
-    {
-        Directory.CreateDirectory(ToolRootPath);
-        var temporaryStatePath = Path.Combine(
-            ToolRootPath,
-            $".current-{Guid.NewGuid():N}.json");
-        try
-        {
-            File.WriteAllText(
-                temporaryStatePath,
-                JsonSerializer.Serialize(state, RuntimeJsonContext.Default.UnityCliState));
-            File.Move(temporaryStatePath, StateFilePath, overwrite: true);
-        }
-        finally
-        {
-            TryDeleteFile(temporaryStatePath);
-        }
-    }
+        => UnityCliInstallationStorage.ReadState(ToolRootPath);
 
     private static string GetVersionDirectory(string version)
     {
@@ -671,9 +608,15 @@ public sealed class UnityCliToolService
             return;
         }
 
+        UnityCliState? previous;
+        try { previous = UnityCliInstallationStorage.ReadState(ToolRootPath, previous: true); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return; }
         foreach (var directory in Directory.EnumerateDirectories(ToolRootPath))
         {
-            if (Path.GetFileName(directory).Equals(currentVersion, StringComparison.OrdinalIgnoreCase))
+            var name = Path.GetFileName(directory);
+            if (name.Equals(currentVersion, StringComparison.OrdinalIgnoreCase)
+                || name.Equals(previous?.Version, StringComparison.OrdinalIgnoreCase)
+                || !SemanticVersionPattern.IsMatch(name))
             {
                 continue;
             }
@@ -681,7 +624,8 @@ public sealed class UnityCliToolService
             try
             {
                 var fullPath = Path.GetFullPath(directory);
-                if (IsDirectChild(fullPath, Path.GetFullPath(ToolRootPath)))
+                if (IsDirectChild(fullPath, Path.GetFullPath(ToolRootPath))
+                    && (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) == 0)
                 {
                     Directory.Delete(fullPath, recursive: true);
                 }
@@ -721,21 +665,6 @@ public sealed class UnityCliToolService
         catch
         {
             // Best-effort cleanup of an empty version directory.
-        }
-    }
-
-    private static void TryTerminate(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-        }
-        catch
-        {
-            // Best-effort cleanup of a failed compatibility check.
         }
     }
 

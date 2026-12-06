@@ -231,15 +231,17 @@ public sealed class UnityCliAuthService
             RedirectStandardError = true
         };
         UnityCliPrivacy.Apply(startInfo);
-        foreach (var argument in new[] { "--format", "json", "--non-interactive", "--no-log-proxy", "auth", "token" })
+        foreach (var argument in new[] { "--format", "json", "--non-interactive", "--no-log-proxy", "cloud", "orgs" })
         {
             startInfo.ArgumentList.Add(argument);
         }
 
         using var process = new Process { StartInfo = startInfo };
-        // Drain and discard the token. Unity owns its storage and Editor handoff.
+        // This read-only authenticated request lets Unity renew its saved session.
+        // Token export is no longer supported by current CLI releases.
         process.OutputDataReceived += (_, _) => { };
         process.ErrorDataReceived += (_, _) => { };
+        await UnityCliCommandCatalog.ApplyAsync(startInfo, cancellationToken);
         if (!process.Start()) return SessionRefreshUnavailableState();
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
@@ -300,19 +302,23 @@ public sealed class UnityCliAuthService
         startInfo.ArgumentList.Add("auth");
         startInfo.ArgumentList.Add(command);
         if (command == "logout") startInfo.ArgumentList.Add("--yes");
+        await UnityCliCommandCatalog.ApplyAsync(startInfo, cancellationToken);
 
         using var process = new Process { StartInfo = startInfo };
         var standardOutputBuilder = new StringBuilder();
         var standardErrorBuilder = new StringBuilder();
         var outputSync = new object();
+        var outputOverflow = false;
         process.OutputDataReceived += (_, eventArgs) =>
         {
             if (eventArgs.Data is not null)
             {
                 lock (outputSync)
                 {
-                    standardOutputBuilder.AppendLine(eventArgs.Data);
+                    if (standardOutputBuilder.Length + eventArgs.Data.Length > 1024 * 1024) outputOverflow = true;
+                    else standardOutputBuilder.AppendLine(eventArgs.Data);
                 }
+                if (outputOverflow) TryTerminate(process);
             }
         };
         process.ErrorDataReceived += (_, eventArgs) =>
@@ -321,8 +327,10 @@ public sealed class UnityCliAuthService
             {
                 lock (outputSync)
                 {
-                    standardErrorBuilder.AppendLine(eventArgs.Data);
+                    if (standardErrorBuilder.Length + eventArgs.Data.Length > 1024 * 1024) outputOverflow = true;
+                    else standardErrorBuilder.AppendLine(eventArgs.Data);
                 }
+                if (outputOverflow) TryTerminate(process);
             }
         };
 
@@ -344,6 +352,9 @@ public sealed class UnityCliAuthService
 
             lock (outputSync)
             {
+                if (outputOverflow)
+                    return new(true, false, string.Empty, string.Empty, string.Empty,
+                        "Unity CLI returned too much account data. The saved session has not been cleared.") { SessionState = "unavailable" };
                 return ParseResult(
                     command,
                     process.ExitCode,
@@ -417,6 +428,9 @@ public sealed class UnityCliAuthService
         return new(true, false, string.Empty, string.Empty, string.Empty, message);
     }
 
+    internal static bool IsKnownSessionState(string state)
+        => state.ToLowerInvariant() is "" or "fresh" or "valid" or "stale" or "expired" or "none" or "unresolved" or "unavailable";
+
     private static bool TryParseJsonResult(
         string command,
         int exitCode,
@@ -434,6 +448,8 @@ public sealed class UnityCliAuthService
             using var document = JsonDocument.Parse(json);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return false;
+            if (root.TryGetProperty("success", out var successFlag)
+                && successFlag.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
             if (exitCode != 0 || (root.TryGetProperty("success", out var commandSuccess) && commandSuccess.ValueKind == JsonValueKind.False))
             {
                 if (command == "status" && exitCode == 3
@@ -460,7 +476,13 @@ public sealed class UnityCliAuthService
                 if (!data.TryGetProperty("loggedIn", out var loggedInValue)
                     || loggedInValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
                 var reportedLoggedIn = ReadBoolean(data, "loggedIn");
-                var sessionState = ReadString(data, "sessionState") ?? string.Empty;
+                var sessionState = (ReadString(data, "sessionState") ?? string.Empty).ToLowerInvariant();
+                if (!IsKnownSessionState(sessionState))
+                {
+                    state = new(true, false, string.Empty, string.Empty, string.Empty,
+                        "Unity CLI returned an unsupported account status. The saved session has not been cleared.") { SessionState = "unavailable" };
+                    return true;
+                }
                 if (sessionState is "unresolved" or "unavailable")
                 {
                     state = new(true, false, string.Empty, string.Empty, string.Empty, "Unity account status is temporarily unavailable. Try again.") { SessionState = "unavailable" };
@@ -521,11 +543,14 @@ public sealed class UnityCliAuthService
 
     private static string? GetFirstUserFacingOutputLine(string output)
     {
+        if (output.TrimStart().StartsWith('{') || output.TrimStart().StartsWith('[')) return null;
         foreach (var line in output.Split(
                      ['\r', '\n'],
                      StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            if (IsProgressRecord(line) || line.StartsWith("{", StringComparison.Ordinal))
+            if (IsProgressRecord(line) || line.StartsWith("{", StringComparison.Ordinal)
+                || line.StartsWith("auth_url=", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("adoptable=", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }

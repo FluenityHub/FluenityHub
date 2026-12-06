@@ -1,0 +1,49 @@
+name: Build x64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: 10.0.404
+
+      - name: Read application version
+        shell: pwsh
+        run: |
+          $project = [xml](Get-Content FluenityHub.WinUIHost/FluenityHub.WinUIHost.csproj -Raw)
+          $version = @($project.Project.PropertyGroup.Version | Where-Object { $_ })
+          if ($version.Count -ne 1) { throw 'Expected one application version' }
+          $version = [string]$version[0]
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid application version' }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build x64 release
+        shell: pwsh
+        run: ./scripts/Build-X64Release.ps1 -Version $env:APP_VERSION -SkipMsix
+
+      - name: Verify CLI compatibility and recovery contracts
+        shell: pwsh
+        run: ./scripts/Test-UnityCliContracts.ps1 -AppDirectory "$PWD/.release-tools/portable/$env:APP_VERSION"
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FluenityHub-win-x64-portable
+          path: artifacts/release/${{ env.APP_VERSION }}/FluenityHub-${{ env.APP_VERSION }}-win-x64-portable.zip
+          if-no-files-found: error
