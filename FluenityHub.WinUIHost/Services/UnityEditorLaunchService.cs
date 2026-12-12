@@ -8,7 +8,11 @@ namespace FluenityHub_WinUIHost.Services;
 public sealed record UnityEditorLaunchResult(
     bool Succeeded,
     string Message,
-    Process? EditorProcess = null);
+    Process? EditorProcess = null)
+{
+    internal bool WasCanceled { get; init; }
+    internal bool WasUpgrade { get; init; }
+}
 
 /// <summary>
 /// Opens Unity Editors using the same account and Licensing Client handoff used
@@ -18,6 +22,7 @@ public sealed class UnityEditorLaunchService
 {
     private readonly AppSettingsStore _settingsStore = new();
     private readonly UnityCliAuthService _cliAuthService = new();
+    internal Func<UnityProjectUpgrade, Task<UpgradeChoice?>>? ConfirmUpgradeAsync { get; init; }
 
     public async Task<UnityEditorLaunchResult> LaunchBlankEditorAsync(
         UnityEditorInfo editor,
@@ -70,22 +75,26 @@ public sealed class UnityEditorLaunchService
             return new(false, $"Project path not found: {projectPath}");
         }
         var settings = _settingsStore.Load();
-        if (!settings.LaunchEditorInOfflineMode)
+        try
         {
-            try
-            {
-                return await LaunchWithCliAsync(editorExecutable, projectPath, targetPlatform, extraArguments, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                return new(false, "Opening the Unity project was canceled.");
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or Win32Exception)
-            {
-                UnityEditorLaunchDiagnostics.Write("Launch", $"Unity CLI handoff failed: {ex.GetType().Name}");
-                return new(false, $"Unable to launch Unity Editor: {ex.Message}");
-            }
+            var sourceVersion = await Task.Run(() => UnityHubProjectService.ParseProjectVersion(projectPath), cancellationToken);
+            var requiresUpgrade = UnityProjectUpgrade.CrossesCloudBoundary(sourceVersion, editorVersion);
+            if (!settings.LaunchEditorInOfflineMode)
+                return await LaunchWithCliAsync(editorExecutable, projectPath, editorVersion, requiresUpgrade,
+                    targetPlatform, extraArguments, cancellationToken);
+            if (requiresUpgrade)
+                return new(false, $"Use Unity {sourceVersion} to stay offline, or turn off offline Editor mode to review the upgrade.");
         }
+        catch (OperationCanceledException)
+        {
+            return new(false, "Opening the Unity project was canceled.") { WasCanceled = true };
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or Win32Exception)
+        {
+            UnityEditorLaunchDiagnostics.Write("Launch", $"Unity CLI handoff failed: {ex.GetType().Name}");
+            return new(false, $"Unable to launch Unity Editor: {ex.Message}");
+        }
+
         UnityEditorLaunchDiagnostics.Write("Auth", "Offline Editor mode; no account credential is passed to the Editor.");
 
         UnityLicensingClientSession? licensingSession = null;
@@ -204,7 +213,7 @@ public sealed class UnityEditorLaunchService
     }
 
     private async Task<UnityEditorLaunchResult> LaunchWithCliAsync(
-        string editorExecutable, string projectPath, string? targetPlatform,
+        string editorExecutable, string projectPath, string? editorVersion, bool requiresUpgrade, string? targetPlatform,
         string? extraArguments, CancellationToken cancellationToken)
     {
         if (UnityAccountConnectionState.IsDisconnected)
@@ -225,11 +234,36 @@ public sealed class UnityEditorLaunchService
             arguments.Add("--args");
             arguments.Add(extraArguments);
         }
-        var result = await UnityCliCommandService.RunAsync(arguments, cancellationToken, TimeSpan.FromMinutes(2));
+        var result = requiresUpgrade ? null
+            : await UnityCliCommandService.RunAsync(arguments, cancellationToken, TimeSpan.FromMinutes(2));
+        var upgrading = false;
+        if (result is null || result.RequiresProjectUpgrade)
+        {
+            var target = FileVersionInfo.GetVersionInfo(editorExecutable).ProductVersion?.Split('_')[0];
+            if (string.IsNullOrWhiteSpace(target) || editorVersion is not null && target != editorVersion)
+                return new(false, "The selected Editor version could not be verified. Refresh Installs before upgrading.");
+            if (ConfirmUpgradeAsync is null)
+                return new(false, "Open the project in FluenityHub to confirm the upgrade.");
+
+            var request = await Task.Run(() => UnityProjectUpgrade.Read(projectPath, target,
+                !string.IsNullOrWhiteSpace(targetPlatform) || !string.IsNullOrWhiteSpace(extraArguments)), cancellationToken);
+            var choice = await ConfirmUpgradeAsync(request);
+            if (choice is null) return new(false, "Project upgrade canceled.") { WasCanceled = true };
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var upgrade = await Task.Run(() => request.BuildArguments(choice), cancellationToken);
+            if (UnityAccountConnectionState.IsDisconnected)
+                return new(false, "Sign in to Unity before upgrading this project.");
+
+            // The upgrade itself opens the Editor. Never follow it with a second launch.
+            upgrading = true;
+            result = await UnityCliCommandService.RunAsync(upgrade, cancellationToken, TimeSpan.FromMinutes(15));
+        }
         if (!result.Succeeded) return new(false, result.Message);
         Process? editor = null;
         if (result.Data.ValueKind == System.Text.Json.JsonValueKind.Object
-            && result.Data.TryGetProperty("launchedPid", out var pid) && pid.TryGetInt32(out var id))
+            && result.Data.TryGetProperty("launchedPid", out var pid)
+            && pid.ValueKind == System.Text.Json.JsonValueKind.Number && pid.TryGetInt32(out var id) && id > 0)
         {
             try { editor = Process.GetProcessById(id); }
             catch (ArgumentException) { return new(false, "Unity Editor stopped during startup."); }
@@ -239,7 +273,7 @@ public sealed class UnityEditorLaunchService
             }
             catch (OperationCanceledException)
             {
-                TryTerminate(editor);
+                if (!upgrading) TryTerminate(editor);
                 editor.Dispose();
                 throw;
             }
@@ -251,7 +285,7 @@ public sealed class UnityEditorLaunchService
             }
         }
         UnityEditorLaunchDiagnostics.Write("Launch", "Unity CLI completed the account and organization handoff.");
-        return new(true, "Unity Editor is starting.", editor);
+        return new(true, "Unity Editor is starting.", editor) { WasUpgrade = upgrading };
     }
 
 

@@ -14,7 +14,7 @@ var host = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(app, "F
 const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
 Type Type(string name) => host.GetType("FluenityHub_WinUIHost.Services." + name, throwOnError: true)!;
 object? Call(Type type, string method, params object?[] values) => type.GetMethod(method, Static)!.Invoke(null, values);
-T Property<T>(object value, string name) => (T)value.GetType().GetProperty(name)!.GetValue(value)!;
+T Property<T>(object value, string name) => (T)value.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(value)!;
 var count = 0;
 void Check(bool value, string message) { if (!value) throw new Exception(message); count++; Console.WriteLine("PASS: " + message); }
 void Reject(Action action, Type expected, string message)
@@ -70,6 +70,59 @@ var malformedCommand = Call(command, "Parse", 0, "{\"success\":\"true\",\"data\"
 Check(!Property<bool>(malformedCommand, "Succeeded"), "Malformed success flags are not accepted");
 var finalError = Call(command, "Parse", 6, "{\"success\":true,\"data\":[]}\n{\"success\":false,\"errors\":[{\"message\":\"Final failure\"}]}")!;
 Check(!Property<bool>(finalError, "Succeeded") && Property<string>(finalError, "Message") == "Final failure", "Final error envelopes win over earlier output");
+const string notice = """{"code":"OPEN_UPGRADE_WITH_PROJECTS_UPGRADE","remediation":{"command":"untrusted command","requiresUserApproval":true}}""";
+foreach (var code in new[] { "PROJECT_UPGRADE_REQUIRED", "CLOUD_CHOICE_REQUIRED" })
+{
+    var failed = Call(command, "Parse", 2, JsonSerializer.Serialize(new { success = false, errors = new[] { new { code, message = "untrusted command" } } }))!;
+    Check(Property<string>(failed, "ErrorCode") == code && Property<bool>(failed, "RequiresProjectUpgrade")
+        && !Property<string>(failed, "Message").Contains("untrusted"), $"{code} routes to a decision instead of raw command text");
+}
+var noticeOnly = Call(command, "Parse", 2, "{\"success\":false,\"notifications\":[" + notice + "]}")!;
+Check(Property<bool>(noticeOnly, "RequiresProjectUpgrade"), "Recognized upgrade notifications work without an error code");
+var otherFailure = Call(command, "Parse", 3, "{\"success\":false,\"errors\":[{\"code\":\"NOT_SIGNED_IN\"}],\"notifications\":[" + notice + "]}")!;
+Check(!Property<bool>(otherFailure, "RequiresProjectUpgrade"), "An unrelated error cannot trigger an upgrade");
+var ordinaryOpen = Call(command, "Parse", 0, "{\"success\":true,\"data\":{\"launchedPid\":42},\"notifications\":[" + notice + "]}")!;
+Check(!Property<bool>(ordinaryOpen, "RequiresProjectUpgrade") && Property<JsonElement>(ordinaryOpen, "Data").GetProperty("launchedPid").GetInt32() == 42,
+    "Successful launches retain the Editor PID and never trigger another open");
+
+var upgrade = Type("UnityProjectUpgrade");
+bool NeedsUpgrade(string from, string to) => (bool)Call(upgrade, "CrossesCloudBoundary", from, to)!;
+Check(NeedsUpgrade("6000.6.12f1", "6000.7.0f1") && NeedsUpgrade("2022.3.62f3", "6000.10.0b1"), "Upgrades onto 6.7 or later require confirmation");
+Check(!NeedsUpgrade("6000.6.12f1", "6000.6.13f1") && !NeedsUpgrade("6000.7.0f1", "6000.7.0f1")
+    && !NeedsUpgrade("6000.7.0f1", "6000.6.12f1"), "No new upgrade prompt for ordinary launches or downgrades");
+var project = NewRoot("Sample project");
+var settings = Directory.CreateDirectory(Path.Combine(project, "ProjectSettings")).FullName;
+var versionFile = Path.Combine(settings, "ProjectVersion.txt");
+var cloudFile = Path.Combine(settings, "ProjectSettings.asset");
+File.WriteAllText(versionFile, "m_EditorVersion: 6000.6.12f1\n");
+File.WriteAllText(cloudFile, "PlayerSettings:\n  cloudProjectId: \n");
+object ReadUpgrade() => Call(upgrade, "Read", project, "6000.7.0f1", true)!;
+string[] UpgradeArgs(object request, string mode, string org = "", string id = "")
+{
+    var choice = Activator.CreateInstance(Type("UpgradeChoice"), [Enum.Parse(Type("UpgradeCloudMode"), mode), org, id]);
+    return (string[])upgrade.GetMethod("BuildArguments", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(request, [choice])!;
+}
+var local = ReadUpgrade();
+var keepLocal = UpgradeArgs(local, "KeepCurrent");
+Check(keepLocal.SequenceEqual(["projects", "upgrade", project, "--to", "6000.7.0f1", "--yes", "--no-cloud"]), "Local upgrade never creates a Cloud link");
+var linkExisting = UpgradeArgs(local, "LinkExisting", "My Team", "Game & Tools");
+Check(linkExisting.TakeLast(4).SequenceEqual(["--cloud-project", "Game & Tools", "--cloud-org", "My Team"]), "Existing Cloud names stay separate argument values");
+var createCloud = UpgradeArgs(local, "Create", "My Team");
+Check(createCloud.TakeLast(5).SequenceEqual(["--cloud", "--cloud-org", "My Team", "--coppa", "unspecified"]), "New Cloud projects require a deliberate organization choice");
+Reject(() => UpgradeArgs(local, "LinkExisting", "My Team", "--cloud"), typeof(InvalidDataException), "Cloud values cannot inject options");
+Reject(() => UpgradeArgs(local, "Create"), typeof(InvalidDataException), "Cannot silently pick a default organization");
+File.WriteAllText(cloudFile, "PlayerSettings:\n  cloudProjectId: 28b6b8b0-bca3-46cf-a350-ef19272a6b16\n");
+Reject(() => UpgradeArgs(local, "KeepCurrent"), typeof(InvalidDataException), "Link changes during confirmation invalidate consent");
+var linked = ReadUpgrade();
+Check(Property<string>(linked, "CloudProjectId").Length > 0 && UpgradeArgs(linked, "KeepCurrent").SequenceEqual(keepLocal), "Linked upgrades preserve the existing link");
+Reject(() => UpgradeArgs(linked, "Create", "My Team"), typeof(InvalidDataException), "Cannot replace an existing link during upgrade");
+File.WriteAllText(versionFile, "m_EditorVersion: 6000.6.13f1\n");
+Reject(() => UpgradeArgs(linked, "KeepCurrent"), typeof(InvalidDataException), "Version changes invalidate consent");
+Reject(() => Call(upgrade, "Read", project, "6000.7 --yes", false), typeof(InvalidDataException), "Only exact Editor releases are accepted");
+File.WriteAllText(cloudFile, "PlayerSettings:\n  cloudProjectId: \n  cloudProjectId: different\n");
+Reject(() => ReadUpgrade(), typeof(InvalidDataException), "Conflicting Cloud metadata cannot be mistaken for a local project");
+File.Move(cloudFile, cloudFile + ".bak");
+Reject(() => ReadUpgrade(), typeof(InvalidDataException), "Missing Cloud metadata cannot be mistaken for a local project");
 const string rows = """[{"product":"Unity Personal","type":"Assigned","serial":"SECRET","accessToken":"SECRET","password":"SECRET"}]""";
 Check(Licenses(rows).Length == 1 && Licenses("{\"items\":" + rows + ",\"newField\":true}").Length == 1, "Both license schemas accept additive fields");
 Check(!Property<string>(Licenses(rows)[0], "Details").Contains("SECRET"), "License details do not expose sensitive fields");
@@ -91,6 +144,8 @@ async Task Validate(string scenario, Type? expected = null, CancellationToken ca
         if (expected is not null) throw new Exception("Incompatible candidate was accepted: " + scenario);
         Check(true, "Read-only compatibility probes pass: " + scenario);
         var catalog = await Catalog(isolatedFixture);
+        foreach (var upgradeArgs in new[] { keepLocal, linkExisting, createCloud })
+            Check((await Resolve(catalog, upgradeArgs)).SequenceEqual(upgradeArgs), $"Upgrade arguments survive discovery: {scenario}");
         if (scenario == "renamed")
             Check((await Resolve(catalog, "auth", "login")).SequenceEqual(["identity", "signin"]), "Advertised renamed commands are resolved, not hardcoded by CLI version");
         if (scenario == "license-list")
@@ -110,7 +165,9 @@ async Task Validate(string scenario, Type? expected = null, CancellationToken ca
         || line.EndsWith(" auth status") || line.EndsWith(" identity check")), "Validation never signs in/out, activates, or installs");
 }
 foreach (var scenario in new[] { "valid", "signed-out", "offline", "renamed", "no-manifest", "manifest-invalid", "license-list" }) await Validate(scenario);
-foreach (var scenario in new[] { "wrong-version", "removed-command", "removed-option", "new-schema", "unknown-session", "bad-json", "overflow", "ambiguous-command" }) await Validate(scenario, typeof(InvalidDataException));
+foreach (var scenario in new[] { "wrong-version", "removed-command", "removed-option", "no-upgrade", "no-local", "cloud-arity",
+    "target-arity", "no-path", "new-schema", "unknown-session", "bad-json", "overflow", "ambiguous-command" })
+    await Validate(scenario, typeof(InvalidDataException));
 using (var canceled = new CancellationTokenSource(TimeSpan.FromMilliseconds(400))) await Validate("hang", typeof(OperationCanceledException), canceled.Token);
 await Validate("hang", typeof(TimeoutException));
 try

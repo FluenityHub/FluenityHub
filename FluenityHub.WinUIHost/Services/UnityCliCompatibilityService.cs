@@ -11,7 +11,7 @@ internal static class UnityCliCompatibilityService
     // Application operations are bound to the installed CLI's advertised command tree.
     private static readonly Probe[] RequiredOperations =
     [
-        new([], ["--format", "--non-interactive", "--no-log-proxy", "--no-banner"]),
+        new([], ["--format", "--non-interactive", "--no-log-proxy", "--no-banner", "--verbose"]),
         new(["auth", "status"], []),
         new(["auth", "login"], []),
         new(["auth", "logout"], ["--yes"]),
@@ -20,9 +20,10 @@ internal static class UnityCliCompatibilityService
         new(["license", "activate"], ["--personal", "--serial", "--file", "--generate-request", "--accept-eula"]),
         new(["license", "server", "status"], []),
         new(["install-modules"], ["--editor-version", "--module", "--reinstall", "--force", "--no-child-modules", "--cm", "--yes", "--accept-eula", "--retries"]),
-        new(["install"], ["--architecture", "--changeset", "--module", "--resume", "--yes", "--accept-eula", "--dry-run"]),
-        new(["uninstall"], ["--yes"]),
+        new(["install"], ["--architecture", "--changeset", "--module", "--cm", "--resume", "--yes", "--accept-eula", "--dry-run"]),
+        new(["uninstall"], ["--architecture", "--yes"]),
         new(["open"], ["--editor-path", "--build-target", "--args"]),
+        new(["projects", "upgrade"], []),
         new(["editors"], ["--installed"]),
         new(["editors", "default"], ["--unset"]),
         new(["editors", "add"], [])

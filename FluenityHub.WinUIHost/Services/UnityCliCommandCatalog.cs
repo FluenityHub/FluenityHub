@@ -99,6 +99,7 @@ internal sealed class UnityCliCommandCatalog
             var index = 0;
             while (index < arguments.Count && arguments[index].StartsWith('-'))
                 index = await AddOptionAsync(_root, arguments, output, index, cancellationToken);
+            var isUpgrade = index + 1 < arguments.Count && arguments[index] == "projects" && arguments[index + 1] == "upgrade";
             var node = _root;
             while (index < arguments.Count && !arguments[index].StartsWith('-'))
             {
@@ -118,6 +119,20 @@ internal sealed class UnityCliCommandCatalog
             }
             if (node != _root && (index == arguments.Count || arguments[index].StartsWith('-'))
                 && Child(node, "list") is { } listing) node = listing;
+            if (isUpgrade)
+            {
+                // A parent command can accept arbitrary project names. Never mistake one for an upgrade command.
+                if (node.Path.Length != 2) throw Unsupported("the project upgrade command is unavailable");
+                if (!node.AllowsPositionals && !node.HelpRead) await ReadHelpAsync(node, cancellationToken);
+                if (!node.AllowsPositionals) throw Unsupported("the upgrade command no longer takes a project path");
+                foreach (var name in new[] { "--to", "--yes", "--no-cloud", "--cloud", "--cloud-project", "--cloud-org", "--coppa" })
+                {
+                    var option = await FindOptionAsync(node, name, cancellationToken);
+                    var expectsValue = name is "--to" or "--cloud-project" or "--cloud-org" or "--coppa";
+                    if (option.HasValue != expectsValue || option.Variadic)
+                        throw Unsupported($"the upgrade option '{name}' changed its argument format");
+                }
+            }
             output.AddRange(node.Path);
             while (index < arguments.Count)
             {

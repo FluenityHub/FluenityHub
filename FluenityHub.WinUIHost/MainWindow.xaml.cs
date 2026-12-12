@@ -564,6 +564,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal static async Task<UpgradeChoice?> ConfirmProjectUpgradeAsync(UnityProjectUpgrade request)
+    {
+        if (Instance is not { } window || window.Content.XamlRoot is not { } root)
+            return null;
+        if (window._isHiddenToTray) window.RestoreWindow();
+        var dialog = new Dialogs.ProjectUpgradeDialog(request)
+        {
+            XamlRoot = root,
+            RequestedTheme = window.CurrentTheme
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary ? dialog.Choice : null;
+    }
+
     private async void LaunchProjectFromTray(UnityProjectInfo project)
     {
         _activeTrayEditorLaunches++;
@@ -579,10 +592,12 @@ public sealed partial class MainWindow : Window
 
             if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
             {
-                var result = await new UnityEditorLaunchService().LaunchProjectAsync(
+                var launcher = new UnityEditorLaunchService { ConfirmUpgradeAsync = ConfirmProjectUpgradeAsync };
+                var result = await launcher.LaunchProjectAsync(
                     exePath,
                     project.Path,
                     project.Version);
+                if (result.WasCanceled) return;
                 if (result.Succeeded)
                 {
                     NotifyEditorLaunched(result.EditorProcess, project.Path);

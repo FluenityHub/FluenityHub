@@ -186,24 +186,20 @@ public sealed class UnityProjectShareLinkService
     private async Task<(string? Token, string ErrorMessage)>
         ExchangeUnityGatewayTokenAsync(CancellationToken cancellationToken)
     {
-        string accessToken;
-        string accountKey;
-        if (UnitySharedAuthService.TryGetActiveAccessToken(out var sharedToken, out _)
-            && sharedToken is not null && UnitySharedAuthService.IsAccessTokenUsable(sharedToken))
+        if (!UnitySharedAuthService.TryGetActiveAccessToken(out var sharedToken, out _)
+            || sharedToken is null || !UnitySharedAuthService.IsAccessTokenUsable(sharedToken))
         {
-            accessToken = sharedToken.Value;
-            accountKey = sharedToken.Account.ForeignKey;
-        }
-        else
-        {
-            var credentials = await new UnityCliAuthService().GetProjectShareCredentialsAsync(cancellationToken);
-            if (credentials is not { } cli)
-                return (null, "Unity Cloud sharing needs an active Unity account. Check your sign-in and try again.");
-            (accessToken, accountKey) = cli;
+            sharedToken = await new UnityCliAuthService().RefreshProjectShareSessionAsync(cancellationToken);
+            if (sharedToken is null)
+                return (null, "Unity Cloud sharing needs a shared Unity session. Sign in to the same account in Unity Hub and try again.");
         }
         if (UnityAccountConnectionState.IsDisconnected)
             return (null, "Sign in to Unity before copying a project link.");
+        if (UnitySharedAuthService.HasUsableUnityGatewayToken(sharedToken))
+            return (sharedToken.UnityTokenValue, string.Empty);
 
+        var accessToken = sharedToken.Value;
+        var accountKey = sharedToken.Account.ForeignKey;
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/auth/v1/genesis-token-exchange/unity")
         {
             Content = new StringContent(

@@ -72,7 +72,7 @@ public sealed partial class EditorsPage : Page
     private readonly UnityHubProjectService _projectService = new();
     private readonly UnityEditorInstallationService _editorInstallationService = new();
     private readonly UnityEditorReleaseService _editorReleaseService = new();
-    private readonly UnityEditorLaunchService _editorLaunchService = new();
+    private readonly UnityEditorLaunchService _editorLaunchService = new() { ConfirmUpgradeAsync = MainWindow.ConfirmProjectUpgradeAsync };
     private readonly UnityModuleInstallationManager _moduleInstallationManager =
         UnityModuleInstallationManager.Instance;
     private readonly List<UnityEditorInfo> _allEditors = [];
@@ -1382,6 +1382,7 @@ public sealed partial class EditorsPage : Page
                             editor.ExecutablePath,
                             dialog.TargetRecentProject.Path,
                             editor.Version);
+                        if (result.WasCanceled) return;
                         if (!result.Succeeded)
                         {
                             ShowStatus(result.Message, InfoBarSeverity.Error);
@@ -1395,6 +1396,7 @@ public sealed partial class EditorsPage : Page
                 case LaunchEditorChoice.Sandbox:
                     {
                         var result = await _editorLaunchService.LaunchBlankEditorAsync(editor);
+                        if (result.WasCanceled) return;
                         if (!result.Succeeded)
                         {
                             ShowStatus(result.Message, InfoBarSeverity.Error);
@@ -1422,6 +1424,7 @@ public sealed partial class EditorsPage : Page
                                 editor.ExecutablePath,
                                 newProjDialog.CreatedProjectPath,
                                 editor.Version);
+                            if (result.WasCanceled) return;
                             if (!result.Succeeded)
                             {
                                 ShowStatus(result.Message, InfoBarSeverity.Error);

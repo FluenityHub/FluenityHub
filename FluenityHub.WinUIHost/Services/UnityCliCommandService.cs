@@ -4,7 +4,11 @@ using System.Text.Json;
 
 namespace FluenityHub_WinUIHost.Services;
 
-internal sealed record UnityCliCommandResult(bool Succeeded, JsonElement Data, string Message);
+internal sealed record UnityCliCommandResult(bool Succeeded, JsonElement Data, string Message)
+{
+    internal string? ErrorCode { get; init; }
+    internal bool RequiresProjectUpgrade => !Succeeded && ErrorCode is "PROJECT_UPGRADE_REQUIRED" or "CLOUD_CHOICE_REQUIRED";
+}
 
 internal static class UnityCliCommandService
 {
@@ -68,10 +72,13 @@ internal static class UnityCliCommandService
         }
         catch (OperationCanceledException)
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            var upgrade = arguments is ["projects", "upgrade", ..];
+            try { if (!process.HasExited) process.Kill(entireProcessTree: !upgrade); }
             catch (InvalidOperationException) { }
             if (cancellationToken.IsCancellationRequested) throw;
-            return new(false, default, "Unity CLI timed out. Try again.");
+            return new(false, default, upgrade
+                ? "Unity CLI timed out. Check the Editor and project version before retrying the upgrade."
+                : "Unity CLI timed out. Try again.");
         }
     }
 
@@ -98,20 +105,34 @@ internal static class UnityCliCommandService
             var succeeded = exitCode == 0 && success.ValueKind == JsonValueKind.True;
             var data = root.TryGetProperty("data", out var value) ? value.Clone() : default;
             var message = succeeded ? string.Empty : "Unity could not complete the operation.";
+            string? code = null;
             if (!succeeded && root.TryGetProperty("errors", out var errors)
                 && errors.ValueKind == JsonValueKind.Array)
             {
                 foreach (var error in errors.EnumerateArray())
                 {
                     if (error.ValueKind != JsonValueKind.Object) continue;
+                    if (error.TryGetProperty("code", out var id) && id.ValueKind == JsonValueKind.String)
+                        code = id.GetString();
                     if (error.TryGetProperty("message", out var text) && text.ValueKind == JsonValueKind.String)
-                    {
-                        message = text.GetString() ?? message;
-                        break;
-                    }
+                        message = Helpers.SensitiveDataRedactor.Redact(text.GetString());
+                    if (code is not null || text.ValueKind == JsonValueKind.String) break;
                 }
             }
-            result = new(succeeded, data, message);
+            // Only recognize the notification identifier. Never execute a suggested command.
+            if (!succeeded && code is null && root.TryGetProperty("notifications", out var notices)
+                && notices.ValueKind == JsonValueKind.Array && notices.EnumerateArray().Any(notice =>
+                    notice.ValueKind == JsonValueKind.Object && notice.TryGetProperty("code", out var id)
+                    && id.ValueKind == JsonValueKind.String && id.GetString() == "OPEN_UPGRADE_WITH_PROJECTS_UPGRADE"))
+                code = "PROJECT_UPGRADE_REQUIRED";
+            message = code switch
+            {
+                "PROJECT_UPGRADE_REQUIRED" => "Unity needs confirmation before upgrading this project.",
+                "CLOUD_CHOICE_REQUIRED" => "Unity needs a Cloud linking choice before upgrading this project.",
+                "NOT_SIGNED_IN" or "SESSION_EXPIRED" => "Sign in to Unity from the account menu and try again.",
+                _ => message
+            };
+            result = new(succeeded, data, message) { ErrorCode = code };
             return true;
         }
         catch (JsonException) { return false; }

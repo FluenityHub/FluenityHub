@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentDialog
+    x:Class="FluenityHub_WinUIHost.Dialogs.ProjectUpgradeDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Upgrade project?"
+    PrimaryButtonText="Upgrade and open"
+    CloseButtonText="Cancel"
+    DefaultButton="Close"
+    Style="{StaticResource DefaultContentDialogStyle}">
+
+    <StackPanel Spacing="12" MaxWidth="472">
+        <TextBlock x:Name="Summary" TextWrapping="Wrap" />
+        <TextBlock Text="Back up the project first. Unity may rewrite scripts and assets, and the older Editor may no longer open it."
+                   TextWrapping="Wrap" />
+        <TextBlock x:Name="LaunchOverrides" Visibility="Collapsed" TextWrapping="Wrap"
+                   Text="Unity uses the project's saved platform and skips custom launch arguments for this upgrade." />
+
+        <TextBlock x:Name="Linked" Visibility="Collapsed" TextWrapping="Wrap"
+                   Text="This project is already linked to Unity Cloud. The upgrade keeps that link." />
+        <RadioButtons x:Name="CloudChoices" Header="Unity Cloud">
+            <RadioButton Content="Keep this project local" AutomationProperties.AutomationId="KeepLocal" />
+            <RadioButton Content="Link to an existing Cloud project" AutomationProperties.AutomationId="LinkExisting" />
+            <RadioButton Content="Create a new Cloud project" AutomationProperties.AutomationId="CreateCloud" />
+        </RadioButtons>
+        <TextBox x:Name="Organization" Header="Organization name or ID" MaxLength="512" Visibility="Collapsed" />
+        <TextBox x:Name="CloudProject" Header="Cloud project name or ID" MaxLength="512" Visibility="Collapsed" />
+        <TextBlock x:Name="NewProjectNotice" Visibility="Collapsed" TextWrapping="Wrap"
+                   Text="Unity will create the Cloud project with its COPPA status set to Unspecified." />
+        <InfoBar x:Name="Diagnostics" Severity="Warning" IsClosable="False"
+                 Title="Build diagnostics will be enabled"
+                 Message="Unity enables diagnostics for linked build profiles that use the project default. Explicit settings stay unchanged. Review each profile before building." />
+    </StackPanel>
+</ContentDialog>

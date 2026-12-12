@@ -27,7 +27,7 @@ public sealed partial class ProjectsPage : Page
     private readonly AppSettingsStore _settingsStore = new();
     private readonly ProjectBackupService _projectBackupService = new();
     private readonly UnityEditorReleaseService _editorReleaseService = new();
-    private readonly UnityEditorLaunchService _editorLaunchService = new();
+    private readonly UnityEditorLaunchService _editorLaunchService = new() { ConfirmUpgradeAsync = MainWindow.ConfirmProjectUpgradeAsync };
     private readonly UnityProjectShareLinkService _projectShareLinkService = new();
     private readonly WindowsShareService _windowsShareService = new();
     private readonly ProjectConnectionService _projectConnectionService;
@@ -2945,6 +2945,7 @@ public sealed partial class ProjectsPage : Page
                 editorVersion,
                 targetPlatform,
                 extraArgs);
+            if (result.WasCanceled) return;
             if (!result.Succeeded)
             {
                 ShowStatus(result.Message, InfoBarSeverity.Error);
@@ -2952,7 +2953,7 @@ public sealed partial class ProjectsPage : Page
             }
 
             MainWindow.Instance?.NotifyEditorLaunched(result.EditorProcess, project.Path);
-            if (!string.IsNullOrEmpty(targetPlatform))
+            if (!result.WasUpgrade && !string.IsNullOrEmpty(targetPlatform))
             {
                 ShowStatus(
                     $"Launching Unity ({editorVersion}) for platform '{targetPlatform}'...",

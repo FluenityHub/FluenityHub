@@ -10,12 +10,17 @@ File.AppendAllText(Path.Combine(root, "processes.txt"), Environment.ProcessId + 
 var globalFlags = new[] { "--format", "--non-interactive", "--no-log-proxy", "--no-banner", "--version", "--verbose" };
 var localFlags = new[] { "--yes", "--personal", "--serial", "--file", "--generate-request", "--accept-eula",
     "--editor-version", "--module", "--reinstall", "--force", "--no-child-modules", "--cm", "--retries",
-    "--architecture", "--changeset", "--resume", "--dry-run", "--editor-path", "--build-target", "--args", "--installed", "--unset" };
+    "--architecture", "--changeset", "--resume", "--dry-run", "--editor-path", "--build-target", "--args", "--installed", "--unset",
+    "--to", "--no-cloud", "--cloud", "--cloud-project", "--cloud-org", "--coppa" };
 var valued = new HashSet<string> { "--format", "--serial", "--file", "--generate-request", "--editor-version",
-    "--module", "--retries", "--architecture", "--changeset", "--editor-path", "--build-target", "--args" };
+    "--module", "--retries", "--architecture", "--changeset", "--editor-path", "--build-target", "--args",
+    "--to", "--cloud-project", "--cloud-org", "--coppa" };
 var paths = new List<string> { "auth status", "auth login", "auth logout", "cloud orgs", "license activate",
     "license server status", "install-modules", "install", "uninstall", "open", "editors default", "editors add" };
+if (scenario == "cloud-arity") valued.Add("--no-cloud");
+if (scenario == "target-arity") valued.Remove("--to");
 if (scenario != "no-manifest") paths.Add("commands");
+if (scenario != "no-upgrade") paths.Add("projects upgrade");
 if (scenario == "license-list") paths.Add("license list");
 if (scenario == "removed-command") paths.Remove("auth login");
 string Rename(string word) => scenario != "renamed" ? word : word switch
@@ -26,6 +31,7 @@ JsonArray Options(string path, bool global)
     foreach (var flag in global ? globalFlags : localFlags)
     {
         if (scenario == "removed-option" && path == "license activate" && flag == "--accept-eula") continue;
+        if (scenario == "no-local" && flag == "--no-cloud") continue;
         values.Add(new JsonObject { ["long"] = flag, ["short"] = flag == "--version" ? "-V" : flag == "--verbose" ? "-v" : null,
             ["valuePlaceholder"] = valued.Contains(flag) ? "value" : null });
     }
@@ -46,7 +52,8 @@ foreach (var path in paths)
             var aliases = new JsonArray();
             if (actual != word) aliases.Add(word);
             var parameters = new JsonArray();
-            if (words[0] is "open" or "install" or "uninstall" or "editors") parameters.Add(new JsonObject { ["name"] = "value" });
+            if (words[0] is "open" or "install" or "uninstall" or "editors" || word == "upgrade" && scenario != "no-path")
+                parameters.Add(new JsonObject { ["name"] = "value" });
             node = new JsonObject { ["name"] = actual, ["aliases"] = aliases, ["arguments"] = parameters,
                 ["options"] = Options(string.Join(' ', words.Take(i + 1)), false), ["globalOptions"] = Options("", true), ["subcommands"] = new JsonArray() };
             children.Add(node);
@@ -72,7 +79,8 @@ if (args.LastOrDefault() == "--help")
         if (node is null) { Console.WriteLine("Usage: unity [options] [command]"); return 0; }
         nodeChildren = (JsonArray)node["subcommands"]!;
     }
-    var positionals = command is "open" or "install" or "uninstall" || command.StartsWith("editors") ? " [value]" : "";
+    var positionals = command is "open" or "install" or "uninstall" || command.StartsWith("editors")
+        || (command == "projects upgrade" && scenario != "no-path") ? " [value]" : "";
     Console.WriteLine($"Usage: unity {command} [options]{positionals}");
     foreach (var option in Options(command, true).Concat(command.Length == 0 ? [] : Options(command, false)))
     {

@@ -12,7 +12,7 @@ public sealed class UnityCliAuthService
     private static readonly SemaphoreSlim SessionGate = new(1, 1);
     private readonly UnityCliToolService _toolService = new();
 
-    internal async Task<(string AccessToken, string AccountKey)?> GetProjectShareCredentialsAsync(CancellationToken cancellationToken)
+    internal async Task<UnitySharedAccessToken?> RefreshProjectShareSessionAsync(CancellationToken cancellationToken)
     {
         await SessionGate.WaitAsync(cancellationToken);
         try
@@ -20,22 +20,16 @@ public sealed class UnityCliAuthService
             if (UnityAccountConnectionState.IsDisconnected || !NetworkConnectivityService.Current.CanAttemptInternet)
                 return null;
 
-            var token = await UnityCliCommandService.RunAsync(["auth", "token"], cancellationToken, StatusTimeout);
-            if (!token.Succeeded || ReadProjectShareToken(token.Data) is not { } accessToken) return null;
-            var status = await UnityCliCommandService.RunAsync(["auth", "status"], cancellationToken, StatusTimeout);
-            if (!status.Succeeded || !ReadBoolean(status.Data, "loggedIn") || ReadString(status.Data, "mode") != "oauth"
-                || !status.Data.TryGetProperty("account", out var account) || ReadString(account, "foreignKey") is not { Length: > 0 and <= 512 } key
-                || UnityAccountConnectionState.IsDisconnected)
-                return null;
-            return (accessToken, key);
+            var executable = await _toolService.GetVerifiedExecutablePathAsync(cancellationToken);
+            if (executable is null) return null;
+            var state = await RefreshSessionAsync(executable, cancellationToken);
+            if (!state.IsLoggedIn || state.Mode != "oauth" || UnityAccountConnectionState.IsDisconnected) return null;
+
+            return UnitySharedAuthService.TryGetActiveAccessToken(out var token, out _)
+                && token is not null && UnitySharedAuthService.IsAccessTokenUsable(token) ? token : null;
         }
         finally { SessionGate.Release(); }
     }
-
-    internal static string? ReadProjectShareToken(JsonElement data)
-        => ReadString(data, "authMode") == "oauth"
-            && ReadString(data, "accessToken") is { Length: > 0 and <= 32768 } token
-            && !token.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)) ? token : null;
 
     public async Task<UnityCliAuthState> GetStatusAsync(CancellationToken cancellationToken = default)
     {
